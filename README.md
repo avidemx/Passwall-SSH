@@ -1,6 +1,19 @@
-# Passwall-SSH untuk OpenWrt 24 & 25 🚀
+<div align="center">
+
+# Passwall-SSH
+
+**SSH tunneling untuk OpenWrt OpenWrt 24 & 25 🚀**
+
+<p>
+  <img src="https://img.shields.io/badge/OpenWrt-24.10.7%20%7C%2025.12.6-00A6A6?logo=openwrt&logoColor=white" alt="OpenWrt 24.10 dan 25.12">
+  <img src="https://img.shields.io/badge/Target-MT7621%20%7C%20x86__64-blue" alt="MT7621 dan x86 64-bit">
+  <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License">
+</p>
 
 Klien SSH Tunnel ringan untuk OpenWrt dengan antarmuka LuCI yang mendukung **HTTP Payload**, **TLS (Stunnel)**, **WebSocket**, **SlowDNS (DNSTT)**, dan **BadVPN tun2socks**. Dirancang hemat CPU/RAM serta dilengkapi watchdog otomatis agar koneksi tetap stabil.
+
+</div>
+
 
 ![Screenshot](main.JPG)
 
