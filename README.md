@@ -5,7 +5,7 @@
 **SSH tunneling untuk OpenWrt OpenWrt 24 & 25 🚀**
 
 <p>
-  <img src="https://img.shields.io/badge/OpenWrt-24.10.7%20%7C%2025.12.6-00A6A6?logo=openwrt&logoColor=white" alt="OpenWrt 24.10 dan 25.12">
+  <img src="https://img.shields.io/badge/OpenWrt-24.10.x%20%7C%2025.12.x-00A6A6?logo=openwrt&logoColor=white" alt="OpenWrt 24.10 dan 25.12">
   <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License">
 </p>
 
