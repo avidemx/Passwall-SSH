@@ -6,7 +6,6 @@
 
 <p>
   <img src="https://img.shields.io/badge/OpenWrt-24.10.7%20%7C%2025.12.6-00A6A6?logo=openwrt&logoColor=white" alt="OpenWrt 24.10 dan 25.12">
-  <img src="https://img.shields.io/badge/Target-MT7621%20%7C%20x86__64-blue" alt="MT7621 dan x86 64-bit">
   <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License">
 </p>
 
