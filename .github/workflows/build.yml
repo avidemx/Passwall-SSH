@@ -213,9 +213,7 @@ jobs:
         run: |
           set -euo pipefail
           sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=$APP_VERSION/" package/passwall-ssh/Makefile
-          sed -i 's/^PKG_RELEASE:=.*/PKG_RELEASE:=1/' package/passwall-ssh/Makefile
           grep -Fx "PKG_VERSION:=$APP_VERSION" package/passwall-ssh/Makefile
-          grep -Fx 'PKG_RELEASE:=1' package/passwall-ssh/Makefile
 
           cp -a package/passwall-ssh sdk/package/passwall-ssh
           cd sdk
@@ -255,7 +253,7 @@ jobs:
           mkdir -p release verify
           if [[ "$PACKAGE_FORMAT" == "ipk" ]]; then
             PACKAGE="$(find sdk/bin/packages -type f \
-              -name "passwall-ssh_${APP_VERSION}-r1_${PACKAGE_ARCH}.ipk" -print -quit)"
+              -name "passwall-ssh_${APP_VERSION}_${PACKAGE_ARCH}.ipk" -print -quit)"
             test -n "$PACKAGE"
             # OpenWrt 24.10 IPK is a gzip-compressed tar containing
             # debian-binary, control.tar.gz, and data.tar.gz.
