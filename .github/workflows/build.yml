@@ -281,7 +281,7 @@ jobs:
             fi
           elif [[ "$PACKAGE_FORMAT" == "apk" ]]; then
             PACKAGE="$(find sdk/bin/packages -type f \
-              -name "passwall-ssh-${APP_VERSION}-r1.apk" -print -quit)"
+              -name "passwall-ssh-${APP_VERSION}.apk" -print -quit)"
             test -n "$PACKAGE"
             APK_TOOL="$GITHUB_WORKSPACE/sdk/staging_dir/host/bin/apk"
             test -x "$APK_TOOL"
@@ -385,17 +385,6 @@ jobs:
 
           cat > RELEASE_NOTES.md <<NOTES
           ## Passwall-SSH ${APP_VERSION}
-
-          This release contains 18 package assets using the established Passwall-SSH filename convention:
-          - 9 OpenWrt 24.x IPK files
-          - 9 OpenWrt 25.x APK files
-
-          The arm_cortex-a7 and arm_cortex-a7_neon-vfpv4 filenames are compatibility aliases produced from the same sunxi/cortexa7 SDK package, matching the previous v6.2.1 release layout.
-
-          Bundled runtime is taken directly from the repository-root CORE/ directory: passwall-ssh-core, DNSTT SlowDNS client, BadVPN tun2socks, and patched libssh2.
-
-          Source branch: Passwall-SSH-Public
-          Verify downloads with SHA256SUMS.
           NOTES
 
           if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
