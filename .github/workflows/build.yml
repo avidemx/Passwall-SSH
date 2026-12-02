@@ -23,8 +23,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF_NAME" != "Passwall-SSH-Public" ]]; then
-            echo "::error::Pilih branch Passwall-SSH-Public pada menu Branch sebelum menjalankan build."
+          if [[ "$GITHUB_REF_NAME" != "Passwall-SSH-CORE" ]]; then
+            echo "::error::Pilih branch Passwall-SSH-CORE pada menu Branch sebelum menjalankan build."
             exit 1
           fi
 
