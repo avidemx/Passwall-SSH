@@ -307,7 +307,7 @@ fi
 rm -f /etc/passwall-ssh_update.json
 
 # 6. Bersihkan cache
-rm -f "$PKG_FILE" /tmp/do_pw_update.sh /etc/config/passwall-ssh-opkg /etc/config/passwall-ssh.apk-new
+rm -f "$PKG_FILE" /tmp/do_pw_update.sh /etc/config/passwall-ssh-opkg /etc/config/passwall-ssh.apk-new etc/config/passwall-ssh-slowdns.apk-new
 rm -rf /tmp/luci-indexcache /tmp/luci-modulecache /tmp/luci-indexcache.*
 
 # 7. Start kembali jika sebelumnya aktif
@@ -345,40 +345,41 @@ function action_check_services()
     local sys = require "luci.sys"
     local uci = require "luci.model.uci".cursor()
 
-    local active_profile_id = uci:get("passwall-ssh", "main", "selected_profile")
+    local active_mode = uci:get("passwall-ssh", "main", "transport_mode") or "ssh"
     local active_profile = "No Profile"
-
-    if active_profile_id and active_profile_id ~= "" then
-        active_profile = uci:get("passwall-ssh", active_profile_id, "alias") or active_profile_id
+    if active_mode == "slowdns" then
+        active_profile = "SlowDNS"
+    else
+        local active_profile_id = uci:get("passwall-ssh", "main", "selected_profile")
+        if active_profile_id and active_profile_id ~= "" then
+            active_profile = uci:get("passwall-ssh", active_profile_id, "alias") or active_profile_id
+        end
     end
 
     sys.exec("mkdir -p /tmp/state/passwall-ssh")
-    local core = sys.call("pidof badvpn-tun2socks >/dev/null 2>&1") == 0 and "1" or "0"
+    local core_pid = sys.exec("pidof passwall-ssh-core 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
+    local tun_pid = sys.exec("pidof badvpn-tun2socks 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
+    local iface = "tun0"
+    local iface_up = sys.call("ip link show tun0 >/dev/null 2>&1") == 0
+    local core = (core_pid ~= "" and tun_pid ~= "" and iface_up) and "1" or "0"
     local service_state = read_file("/tmp/etc/passwall-ssh.state")
     if service_state == "" then service_state = "STOPPED" end
-    local iface = "tun0"
-    local rx = "0"
-    local tx = "0"
-    local start_time = "0"
+    local rx, tx, start_time = "0", "0", "0"
 
     if core == "1" then
         local cur_rx = read_file("/sys/class/net/" .. iface .. "/statistics/rx_bytes")
         local cur_tx = read_file("/sys/class/net/" .. iface .. "/statistics/tx_bytes")
         if cur_rx ~= "" then rx = cur_rx end
         if cur_tx ~= "" then tx = cur_tx end
-
         write_file("/tmp/state/passwall-ssh/current_rx", rx)
         write_file("/tmp/state/passwall-ssh/current_tx", tx)
 
-        local pid = sys.exec("pidof badvpn-tun2socks | awk '{print $1}' 2>/dev/null"):gsub("%s+", "")
-        if pid ~= "" then
-            start_time = sys.exec("stat -c %Y /proc/" .. pid .. " 2>/dev/null"):gsub("%s+", "")
-            if start_time == "" or not tonumber(start_time) then
-                local cmd = "awk -v btime=$(awk '/btime/ {print $2}' /proc/stat) '{print btime + int($22 / 100)}' /proc/" .. pid .. "/stat 2>/dev/null"
-                start_time = sys.exec(cmd):gsub("%s+", "")
-            end
-            if start_time == "" or not tonumber(start_time) then start_time = "0" end
+        start_time = sys.exec("stat -c %Y /proc/" .. core_pid .. " 2>/dev/null"):gsub("%s+", "")
+        if start_time == "" or not tonumber(start_time) then
+            local cmd = "awk -v btime=$(awk '/btime/ {print $2}' /proc/stat) '{print btime + int($22 / 100)}' /proc/" .. core_pid .. "/stat 2>/dev/null"
+            start_time = sys.exec(cmd):gsub("%s+", "")
         end
+        if start_time == "" or not tonumber(start_time) then start_time = "0" end
 
         if start_time ~= "0" and tonumber(start_time) then
             local current_duration = os.time() - tonumber(start_time)
@@ -390,11 +391,9 @@ function action_check_services()
         if check_rx ~= "" and check_rx ~= "0" then
             local check_tx = read_file("/tmp/state/passwall-ssh/current_tx")
             local check_conn = read_file("/tmp/state/passwall-ssh/current_conn")
-
             write_file("/usr/share/passwall-ssh/last_rx", check_rx)
             write_file("/usr/share/passwall-ssh/last_tx", check_tx)
             write_file("/usr/share/passwall-ssh/last_conn", check_conn)
-
             os.remove("/tmp/state/passwall-ssh/current_rx")
             os.remove("/tmp/state/passwall-ssh/current_tx")
             os.remove("/tmp/state/passwall-ssh/current_conn")
@@ -404,44 +403,41 @@ function action_check_services()
     local last_rx = read_file("/usr/share/passwall-ssh/last_rx")
     local last_tx = read_file("/usr/share/passwall-ssh/last_tx")
     local last_conn = read_file("/usr/share/passwall-ssh/last_conn")
-
     if last_rx == "" then last_rx = "0" end
     if last_tx == "" then last_tx = "0" end
     if last_conn == "" then last_conn = "0" end
 
-local function get_local_ip_info(sys)
-    local route_out = sys.exec([[ip route 2>/dev/null | awk '/^default/ {
-        src=""; dev="";
-        for(i=1;i<=NF;i++) {
-            if($i=="src") src=$(i+1);
-            if($i=="dev") dev=$(i+1);
+    local function get_local_ip_info(sys)
+        local route_out = sys.exec([[ip route 2>/dev/null | awk '/^default/ {
+            src=""; dev="";
+            for(i=1;i<=NF;i++) {
+                if($i=="src") src=$(i+1);
+                if($i=="dev") dev=$(i+1);
+            }
+            if(dev!="tun0" && (src!="" || dev!="")) { print src "|" dev; found=1; exit }
+            if(!fallback && (src!="" || dev!="")) fallback=src "|" dev;
         }
-        if(dev!="tun0" && (src!="" || dev!="")) { print src "|" dev; found=1; exit }
-        if(!fallback && (src!="" || dev!="")) fallback=src "|" dev;
-    }
-    END { if(!found && fallback!="") print fallback }']]) or ""
-    route_out = route_out:gsub("[\r\n]+", "")
-    local src_ip, dev = route_out:match("^([^|]*)|([^|]*)$")
-    src_ip = (src_ip or ""):gsub("%s+", "")
-    dev = (dev or ""):gsub("%s+", "")
+        END { if(!found && fallback!="") print fallback }']]) or ""
+        route_out = route_out:gsub("[\r\n]+", "")
+        local src_ip, dev = route_out:match("^([^|]*)|([^|]*)$")
+        src_ip = (src_ip or ""):gsub("%s+", "")
+        dev = (dev or ""):gsub("%s+", "")
 
-    if src_ip == "" and dev ~= "" and dev:match("^[%w%.%-_]+$") then
-        src_ip = (sys.exec("ip -4 addr show dev '" .. dev .. "' 2>/dev/null | awk '/inet / {split($2,a,\"/\"); print a[1]; exit}'") or ""):gsub("%s+", "")
-    end
+        if src_ip == "" and dev ~= "" and dev:match("^[%w%.%-_]+$") then
+            src_ip = (sys.exec("ip -4 addr show dev '" .. dev .. "' 2>/dev/null | awk '/inet / {split($2,a,\"/\"); print a[1]; exit}'") or ""):gsub("%s+", "")
+        end
 
-    if src_ip ~= "" and dev ~= "" then
-        return src_ip .. " (" .. dev .. ")"
-    elseif src_ip ~= "" then
-        return src_ip
-    elseif dev ~= "" then
-        return dev
-    else
+        if src_ip ~= "" and dev ~= "" then
+            return src_ip .. " (" .. dev .. ")"
+        elseif src_ip ~= "" then
+            return src_ip
+        elseif dev ~= "" then
+            return dev
+        end
         return "Offline"
     end
-end
 
-local local_ip_info = get_local_ip_info(sys):gsub(",", "")
-
+    local local_ip_info = get_local_ip_info(sys):gsub(",", "")
     luci.http.prepare_content("text/plain")
     luci.http.write(core .. ",0,0," .. active_profile .. "," .. rx .. "," .. tx .. "," .. start_time .. "," .. last_conn .. "," .. last_rx .. "," .. last_tx .. "," .. service_state .. "," .. local_ip_info)
 end

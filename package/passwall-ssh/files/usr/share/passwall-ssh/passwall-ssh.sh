@@ -1,16 +1,48 @@
 #!/bin/sh
 
 TUN_DEV="tun0"
-TUN_IP="172.25.0.1/30" 
-ENV_FILE="/usr/share/passwall-ssh/passwall-ssh.env"
-[ -f "$ENV_FILE" ] || exit 1
-. "$ENV_FILE"
+TUN_IP="172.25.0.1/30"
+LOG="/tmp/etc/passwall-ssh.log"
+NFT_TABLE="tunfw"
+ROUTE_TABLE="100"
+TUN2SOCKS_PID="/var/run/passwall-ssh-tun2socks.pid"
+DNSPROXY_PID="/var/run/pw_dnsproxy.pid"
+
+SELECTED="$(uci -q get passwall-ssh.main.selected_profile 2>/dev/null)"
+SECTION="passwall-ssh.$SELECTED"
+HOST="$(uci -q get "$SECTION.host" 2>/dev/null)"
+PROXY_TYPE="$(uci -q get "$SECTION.proxy_type" 2>/dev/null)"
+PROXY_RAW="$(uci -q get "$SECTION.proxy" 2>/dev/null)"
+UDPGW_PORT="$(uci -q get "$SECTION.udpgw_port" 2>/dev/null)"
+DNS_PROTO="$(uci -q get passwall-ssh.main.dns_proto 2>/dev/null)"
+[ -n "$UDPGW_PORT" ] || UDPGW_PORT="7300"
+[ -n "$DNS_PROTO" ] || DNS_PROTO="UDP"
+
+if [ "$PROXY_TYPE" = "HTTP" ] && [ -n "$PROXY_RAW" ] && [ "$PROXY_RAW" != "none" ] && [ "$PROXY_RAW" != "None" ]; then
+    DIAL_HOST="${PROXY_RAW%%:*}"
+else
+    DIAL_HOST="$HOST"
+fi
+
+case "$DNS_PROTO" in
+    DoH|DoH3)
+        DNS_SERVER="$(uci -q get passwall-ssh.main.dns_url 2>/dev/null)"
+        ;;
+    *)
+        DNS_SERVER="$(uci -q get passwall-ssh.main.dns_ip 2>/dev/null)"
+        ;;
+esac
+if [ "$DNS_SERVER" = "manual" ]; then
+    DNS_SERVER="$(uci -q get passwall-ssh.main.dns_manual 2>/dev/null)"
+fi
+[ -n "$DNS_SERVER" ] || DNS_SERVER="1.1.1.1"
 
 LOG="/tmp/etc/passwall-ssh.log"
 NFT_TABLE="tunfw"
 ROUTE_TABLE="100"
 TUN2SOCKS_PID="/var/run/passwall-ssh-tun2socks.pid"
 DNSPROXY_PID="/var/run/pw_dnsproxy.pid"
+ROUTE_START_PID="/var/run/passwall-ssh-route-start.pid"
 
 log() {
     echo "<span color=\"#3C86AB\">[$(date '+%Y-%m-%d %H:%M:%S')] $*</span>" >> "$LOG"
@@ -18,19 +50,41 @@ log() {
 
 fatal() {
     log "FATAL: $1"
-    log "Memicu proses rollback..."
-    stop
-    touch /tmp/etc/passwall-ssh.need_restart
-    exit 1
+    # The watchdog is the single owner of the stop/start transition.
+    if [ ! -f /tmp/etc/passwall-ssh.need_restart ]; then
+        printf '%s\n' "$1" > /tmp/etc/passwall-ssh.need_restart
+    fi
+    log "Failure handed to watchdog for recovery."
+    return 1
+}
+
+port_listening() {
+    { netstat -ln 2>/dev/null; ss -ln 2>/dev/null; } |
+        grep -qE '[:.]5335([[:space:]]|$)'
+}
+
+pid_is_running() {
+    local PID="$1"
+    local PID_STATE
+    case "$PID" in
+        ""|*[!0-9]*) return 1 ;;
+    esac
+    [ -r "/proc/$PID/stat" ] || return 1
+    PID_STATE="$(awk '{print $3}' "/proc/$PID/stat" 2>/dev/null)"
+    [ -n "$PID_STATE" ] && [ "$PID_STATE" != "Z" ] && [ "$PID_STATE" != "X" ]
 }
 
 resolve_server() {
-    log "Upstream connection and DNS resolution of outbound connection..."
 
-    if echo "$HOST" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
-        DNS_IPS="$HOST"
+    if [ -z "$DIAL_HOST" ]; then
+        fatal "SSH host / HTTP proxy is unavailable."
+        return 1
+    fi
+
+    if echo "$DIAL_HOST" | grep -qE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
+        DNS_IPS="$DIAL_HOST"
     else
-        DNS_IPS=$(resolveip -4 -t 5 "$HOST" 2>/dev/null)
+        DNS_IPS=$(resolveip -4 -t 5 "$DIAL_HOST" 2>/dev/null)
     fi
 
     ACTIVE_IPS=$(netstat -tn 2>/dev/null | grep -i 'estab' | awk '{print $5}' | grep -Eo '[0-9]{1,3}(\.[0-9]{1,3}){3}' | sort -u | grep -vE '^(127\.|192\.168\.|10\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)')
@@ -43,14 +97,15 @@ resolve_server() {
     )
 
     if [ -z "$ALL_BYPASS_IPS" ]; then
-        fatal "Tidak ada IP Bypass yang terdeteksi. Pastikan koneksi SSH/Stunnel sudah established."
+        fatal "No bypass IPs were detected for endpoint $DIAL_HOST."
+        return 1
     fi
 
     TMP_HOSTS=$(mktemp)
     cp /etc/hosts "$TMP_HOSTS"
     sed -i '/#PASSWALLSSH/d' "$TMP_HOSTS" 2>/dev/null
     for ip in $ALL_BYPASS_IPS; do
-        echo "$ip $HOST #PASSWALLSSH" >> "$TMP_HOSTS"
+        echo "$ip $DIAL_HOST #PASSWALLSSH" >> "$TMP_HOSTS"
     done
     cat "$TMP_HOSTS" > /etc/hosts
     rm -f "$TMP_HOSTS"
@@ -60,12 +115,13 @@ resolve_server() {
 
 create_tun() {
     ip link show "$TUN_DEV" >/dev/null 2>&1 && ip link del "$TUN_DEV"
-    ip tuntap add mode tun dev "$TUN_DEV" || fatal "Gagal membuat interface $TUN_DEV"
-    ip addr add "$TUN_IP" dev "$TUN_DEV" || fatal "Gagal menetapkan IP ke $TUN_DEV"
-    ip link set "$TUN_DEV" up || fatal "Gagal mengaktifkan (UP) interface $TUN_DEV"
+    ip tuntap add mode tun dev "$TUN_DEV" || { fatal "Failed to create TUN interface $TUN_DEV"; return 1; }
+    ip addr add "$TUN_IP" dev "$TUN_DEV" || { fatal "Failed to assign an IP address to $TUN_DEV"; return 1; }
+    ip link set "$TUN_DEV" up || { fatal "Failed to bring interface $TUN_DEV up"; return 1; }
 }
 
 start_tun2socks() {
+    rm -f "$TUN2SOCKS_PID"
     /usr/bin/badvpn-tun2socks \
         --tundev "$TUN_DEV" \
         --netif-ipaddr 172.25.0.2 \
@@ -75,13 +131,18 @@ start_tun2socks() {
         >/dev/null 2>&1 &
 
     echo $! > "$TUN2SOCKS_PID"
-    
+
     sleep 1
     PID=$(cat "$TUN2SOCKS_PID" 2>/dev/null)
-    if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
-        fatal "badvpn-tun2socks crash atau gagal berjalan!"
+    if [ -z "$PID" ] || ! pid_is_running "$PID"; then
+        fatal "badvpn-tun2socks crashed or failed to start!"
+        return 1
     fi
     sleep 2
+    if ! pid_is_running "$PID"; then
+        fatal "badvpn-tun2socks exited during startup!"
+        return 1
+    fi
 }
 
 setup_nft() {
@@ -118,7 +179,7 @@ setup_nft() {
     add rule inet $NFT_TABLE output ip daddr 255.255.255.255 accept
     add rule inet $NFT_TABLE output meta l4proto { tcp, udp } meta mark set 1"
 
-    echo "$RULES" | nft -f - || fatal "Gagal menerapkan rule nftables"
+    echo "$RULES" | nft -f - || { fatal "Failed to apply nftables rules"; return 1; }
 
     nft add chain inet fw4 passwall_fwd 2>/dev/null
     nft flush chain inet fw4 passwall_fwd 2>/dev/null
@@ -138,7 +199,8 @@ setup_nft() {
 
 setup_route() {
     if ! ip link show "$TUN_DEV" 2>/dev/null | grep -q "UP"; then
-        fatal "Interface $TUN_DEV tidak UP sebelum memasang route!"
+        fatal "Interface $TUN_DEV is not UP before installing routes!"
+        return 1
     fi
 
     ip rule add fwmark 1 table "$ROUTE_TABLE" 2>/dev/null
@@ -175,12 +237,31 @@ start_dnsproxy() {
         DNS_OPTS="$DNS_OPTS --bootstrap=8.8.8.8 --bootstrap=1.1.1.1"
     fi
 
+    rm -f "$DNSPROXY_PID"
     dnsproxy $DNS_OPTS >/dev/null 2>&1 &
     echo $! > "$DNSPROXY_PID"
-    sleep 2
-    
-    if ! (netstat -ln 2>/dev/null || ss -ln 2>/dev/null) | grep -q ":5335"; then
-        fatal "DNSProxy gagal mendengarkan di port 5335!"
+
+    local DNS_READY=0
+    local DNS_WAIT=0
+    local DNS_PID
+    while [ "$DNS_WAIT" -lt 5 ]; do
+        DNS_PID=$(cat "$DNSPROXY_PID" 2>/dev/null)
+        if [ -n "$DNS_PID" ] &&
+           pid_is_running "$DNS_PID" &&
+           port_listening; then
+            DNS_READY=1
+            break
+        fi
+        if [ -n "$DNS_PID" ] && ! pid_is_running "$DNS_PID"; then
+            break
+        fi
+        sleep 1
+        DNS_WAIT=$((DNS_WAIT + 1))
+    done
+
+    if [ "$DNS_READY" != "1" ]; then
+        fatal "DNSProxy failed to listen on port 5335!"
+        return 1
     fi
     
     uci del_list dhcp.@dnsmasq[0].server='127.0.0.1#5335' 2>/dev/null
@@ -192,9 +273,9 @@ start_dnsproxy() {
 
     log "Checking UDP Support | Port : $UDPGW_PORT"
     if nslookup github.com 1.1.1.1 >/dev/null 2>&1; then
-        echo "<font color=\"#00FFFF\">[$(date '+%Y-%m-%d %H:%M:%S')] NICE! Server Support UDP</font>" >> "$LOG"
+        echo "<font color=\"#00FFFF\">[$(date '+%Y-%m-%d %H:%M:%S')] NICE! Server supports UDP</font>" >> "$LOG"
     else
-        log "WARNING: Server Tidak Support UDP atau Periksa Port UDPGW! (Default : 7300)"
+        log "WARNING: Server does not support UDP, or check the UDPGW port (default: 7300)."
     fi
 }
 
@@ -207,14 +288,15 @@ start() {
     WAN_GW=$(ip route 2>/dev/null | awk '/default/ {print $3; exit}')
     WAN_IF=$(ip route 2>/dev/null | awk '/default/ {print $5; exit}')
     
-    resolve_server
-    create_tun
+    resolve_server || return 1
+    create_tun || return 1
     log "Preparing VPN routes"
-    start_tun2socks
-    setup_nft
-    setup_route
-    start_dnsproxy
+    start_tun2socks || return 1
+    setup_nft || return 1
+    setup_route || return 1
+    start_dnsproxy || return 1
     echo "<font color=\"#00FF00\">[$(date '+%Y-%m-%d %H:%M:%S')] Service Started</font>" >> "$LOG"
+    echo "CONNECTED" > /tmp/etc/passwall-ssh.state
 }
 
 stop() {
@@ -267,8 +349,8 @@ stop() {
         rm -f "$DNSPROXY_PID"
     fi
 
-    killall dnsproxy 2>/dev/null
-    killall badvpn-tun2socks 2>/dev/null
+    # Only terminate processes tracked by this service's PID files above.
+    # Avoid killing unrelated DNSProxy or BadVPN instances by process name.
 
     uci del_list dhcp.@dnsmasq[0].server='127.0.0.1#5335' 2>/dev/null
     uci delete dhcp.@dnsmasq[0].noresolv 2>/dev/null
@@ -281,6 +363,9 @@ stop() {
 
 case "$1" in
 start)
+    echo "$$" > "$ROUTE_START_PID"
+    trap 'rm -f "$ROUTE_START_PID"' 0
+    trap 'exit 143' TERM INT HUP
     start
 ;;
 stop)
