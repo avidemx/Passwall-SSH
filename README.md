@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License">
 </p>
 
-Klien SSH Tunnel ringan untuk OpenWrt dengan antarmuka LuCI yang mendukung **HTTP Payload**, **TLS (Stunnel)**, **WebSocket**, **SlowDNS (DNSTT)**, dan **BadVPN tun2socks**. Dirancang hemat CPU/RAM serta dilengkapi watchdog otomatis agar koneksi tetap stabil.
+Klien SSH Tunnel ringan untuk OpenWrt dengan antarmuka LuCI yang mendukung **HTTP Payload**, **TLS (Stunnel)**, **WebSocket**, **SlowDNS (DNSTT)**, dan **UDP-Custom**. Dirancang hemat CPU/RAM serta dilengkapi watchdog otomatis agar koneksi tetap stabil.
 
 </div>
 
