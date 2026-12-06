@@ -249,13 +249,13 @@ jobs:
           fi
           PKGINFO_DIR="$TARGET_STAGING_DIR/pkginfo"
           mkdir -p "$PKGINFO_DIR"
-          printf '%s\\n' libcrypto.so.3 libssl.so.3 > "$PKGINFO_DIR/libopenssl.provides"
-          printf '%s\\n' libgnutls.so.30 > "$PKGINFO_DIR/libgnutls.provides"
-          printf '%s\\n' libz.so.1 > "$PKGINFO_DIR/zlib.provides"
+          printf '%s\n' libcrypto.so.3 libssl.so.3 > "$PKGINFO_DIR/libopenssl.provides"
+          printf '%s\n' libgnutls.so.30 > "$PKGINFO_DIR/libgnutls.provides"
+          printf '%s\n' libz.so.1 > "$PKGINFO_DIR/zlib.provides"
 
-          for entry in \\
-            "$PKGINFO_DIR/libopenssl.provides" \\
-            "$PKGINFO_DIR/libgnutls.provides" \\
+          for entry in \
+            "$PKGINFO_DIR/libopenssl.provides" \
+            "$PKGINFO_DIR/libgnutls.provides" \
             "$PKGINFO_DIR/zlib.provides"; do
             test -s "$entry"
             cat "$entry"
