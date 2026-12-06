@@ -237,10 +237,10 @@ jobs:
           SDK_PACKAGE_CONFIG
           make defconfig
 
-          # OpenWrt SDKs do not include the core OpenSSL/zlib package source
-          # directories. Their runtime packages are normal OpenWrt dependencies;
-          # register the SONAMEs in the SDK staging metadata so CheckDependencies
-          # can match the ELF requirements against DEPENDS (libopenssl + zlib).
+          # SDK package metadata may omit providers for shared libraries that are
+          # installed as normal OpenWrt runtime dependencies. Register the SONAMEs
+          # used by the bundled binaries so CheckDependencies can map them to
+          # DEPENDS (libopenssl + libgnutls + zlib).
           TARGET_STAGING_DIR="$(find staging_dir -mindepth 1 -maxdepth 1 -type d -name 'target-*' -print -quit)"
           if [[ -z "$TARGET_STAGING_DIR" ]]; then
             echo "Target SDK staging directory not found"
@@ -249,15 +249,18 @@ jobs:
           fi
           PKGINFO_DIR="$TARGET_STAGING_DIR/pkginfo"
           mkdir -p "$PKGINFO_DIR"
-          printf '%s\n' libcrypto.so.3 libssl.so.3 > "$PKGINFO_DIR/libopenssl.provides"
-          printf '%s\n' libz.so.1 > "$PKGINFO_DIR/zlib.provides"
+          printf '%s\\n' libcrypto.so.3 libssl.so.3 > "$PKGINFO_DIR/libopenssl.provides"
+          printf '%s\\n' libgnutls.so.30 > "$PKGINFO_DIR/libgnutls.provides"
+          printf '%s\\n' libz.so.1 > "$PKGINFO_DIR/zlib.provides"
 
-          for entry in \
-            "$PKGINFO_DIR/libopenssl.provides" \
+          for entry in \\
+            "$PKGINFO_DIR/libopenssl.provides" \\
+            "$PKGINFO_DIR/libgnutls.provides" \\
             "$PKGINFO_DIR/zlib.provides"; do
             test -s "$entry"
             cat "$entry"
           done
+          grep -Fxq 'libgnutls.so.30' "$PKGINFO_DIR/libgnutls.provides"
 
           make package/passwall-ssh/compile -j"$(nproc)" V=s
 
