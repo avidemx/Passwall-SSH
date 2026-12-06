@@ -313,8 +313,8 @@ header_ui.cfgvalue = function()
         transition: background-color .18s ease, border-color .18s ease, color .18s ease;
     }
     .github-release-link:hover {
-        background: #1177bd;
-        border-color: #1177bd;
+        background: #0875bd;
+        border-color: #0875bd;
         color: #ffffff !important;
     }
 
