@@ -304,17 +304,17 @@ header_ui.cfgvalue = function()
         gap: 6px;
         padding: 6px 12px;
         border-radius: 5px;
-        border: 1px solid rgba(128, 128, 128, 0.3);
-        background: rgba(128, 128, 128, 0.08);
-        color: inherit !important;
+        border: 1px solid #1689d7;
+        background: #1689d7;
+        color: #ffffff !important;
         text-decoration: none !important;
         font-size: 12px;
         font-weight: 600;
         transition: background-color .18s ease, border-color .18s ease, color .18s ease;
     }
     .github-release-link:hover {
-        background: #1689d7;
-        border-color: #1689d7;
+        background: #1177bd;
+        border-color: #1177bd;
         color: #ffffff !important;
     }
 
