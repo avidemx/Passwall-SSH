@@ -563,14 +563,27 @@ function action_check_services()
         else
             core_pid = sys.exec("pidof udp-custom 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
         end
+    elseif core_pid == "" and active_mode == "slowdns" then
+        core_pid = sys.exec("pidof dnstt-client 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
+        if core_pid == "" then
+            local sd_pid = read_file("/var/run/passwall-ssh-slowdns.pid")
+            if sd_pid:match("^%d+$") and fs.stat("/proc/" .. sd_pid, "type") == "dir" then
+                core_pid = sd_pid
+            end
+        end
     end
+
     local tun_pid = sys.exec("pidof badvpn-tun2socks 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
     if tun_pid == "" then
         local t_pid = read_file("/var/run/passwall-ssh-tun2socks.pid")
+        if t_pid == "" then
+            t_pid = read_file("/var/run/passwall-ssh-slowdns/tun2socks.pid")
+        end
         if t_pid:match("^%d+$") and fs.stat("/proc/" .. t_pid, "type") == "dir" then
             tun_pid = t_pid
         end
     end
+
     local iface = "tun0"
     local iface_up = sys.call("ip link show tun0 >/dev/null 2>&1") == 0
     local core = (core_pid ~= "" and tun_pid ~= "" and iface_up) and "1" or "0"
