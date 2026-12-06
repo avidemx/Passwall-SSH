@@ -469,6 +469,10 @@ if [ $INSTALL_STATUS -ne 0 ]; then
     [ -f /tmp/passwall-ssh-slowdns.bak ] && cp -f /tmp/passwall-ssh-slowdns.bak /etc/config/passwall-ssh-slowdns
     rm -f /tmp/passwall-ssh.bak /tmp/passwall-ssh-slowdns.bak
     cleanup_temp
+    if { [ "$ENABLED" = "1" ] || [ "$SD_ENABLED" = "1" ]; } && [ -x "/etc/init.d/passwall-ssh" ]; then
+        echo "Update failed. Restarting previous service..." >> "$LOG_FILE"
+        /etc/init.d/passwall-ssh restart >/dev/null 2>&1 &
+    fi
     exit 1
 fi
 
