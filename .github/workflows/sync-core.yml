@@ -19,7 +19,7 @@ jobs:
   sync:
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout Passwall-SSH destination branch
+      - name: Checkout Passwall-SSH destination main
         uses: actions/checkout@v4
         with:
           ref: main
