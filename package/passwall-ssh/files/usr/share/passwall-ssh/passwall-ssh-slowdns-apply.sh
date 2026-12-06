@@ -1,8 +1,8 @@
 #!/bin/sh
-# Validate SlowDNS settings directly from the dedicated UCI package.
+# Validate SlowDNS settings from the selected unified profile in passwall-ssh.
 
-UCI_PACKAGE="passwall-ssh-slowdns"
-UCI_SECTION="SlowDNS"
+UCI_PACKAGE="passwall-ssh"
+UCI_SECTION=""
 LOG="/tmp/etc/passwall-ssh.log"
 
 log_error() {
@@ -35,24 +35,34 @@ main() {
         return 1
     }
 
-    SLOWDNS_ENABLED=$(uci_value enabled)
-    DNS_TRANSPORT=$(uci_value DNS_TRANSPORT)
-    DNS_RESOLVER=$(uci_value DNS_RESOLVER)
-    DNS_UDP_IP=$(uci_value DNS_UDP_IP)
-    DNS_QTYPE=$(uci_value Type_DNS)
-    DNSTT_DOMAIN=$(uci_value DNSTT_DOMAIN)
-    DNSTT_SERVER_PUBLIC_KEY=$(uci_value DNSTT_SERVER_PUBLIC_KEY)
-    SSH_USERNAME=$(uci_value SSH_USERNAME)
-    SSH_PASSWORD=$(uci_value SSH_PASSWORD)
-
+    SLOWDNS_ENABLED=$(uci -q get "$UCI_PACKAGE.main.enabled" 2>/dev/null)
     [ "$SLOWDNS_ENABLED" = "1" ] || {
-        log_error "SlowDNS is disabled in the main settings."
+        log_error "Passwall-SSH is disabled in the main settings."
         return 1
     }
 
+    UCI_SECTION=$(uci -q get "$UCI_PACKAGE.main.selected_profile" 2>/dev/null)
+    if [ -z "$UCI_SECTION" ] || ! uci -q show "$UCI_PACKAGE.$UCI_SECTION" >/dev/null 2>&1; then
+        log_error "No valid SlowDNS profile is selected."
+        return 1
+    fi
+
+    PROFILE_TYPE=$(uci_value type)
+    [ "$PROFILE_TYPE" = "slowdns" ] || {
+        log_error "Selected profile '$UCI_SECTION' is not a SlowDNS profile."
+        return 1
+    }
+
+    DNS_TRANSPORT=$(uci_value dns_transport)
+    DNS_RESOLVER=$(uci_value dns_resolver)
+    DNS_QTYPE=$(uci_value type_dns)
+    DNSTT_DOMAIN=$(uci_value dnstt_domain)
+    DNSTT_SERVER_PUBLIC_KEY=$(uci_value dnstt_server_public_key)
+    SSH_USERNAME=$(uci_value username)
+    SSH_PASSWORD=$(uci_value password)
+
     [ -n "$DNS_TRANSPORT" ] || DNS_TRANSPORT="UDP"
     DNS_TRANSPORT=$(printf '%s' "$DNS_TRANSPORT" | tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
-    [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="$DNS_UDP_IP"
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="1.1.1.1"
 
     case "$DNS_TRANSPORT" in
@@ -144,12 +154,12 @@ main() {
             ;;
     esac
 
-    [ -n "$DNSTT_DOMAIN" ] || {
-        log_error "Name Server (DNSTT domain) is required."
+[ -n "$DNSTT_DOMAIN" ] || {
+        log_error "Name Server (SlowDNS domain) is required."
         return 1
     }
     printf '%s\n' "$DNSTT_DOMAIN" | grep -qE '^[A-Za-z0-9.-]+$' || {
-        log_error "The Name Server (DNSTT domain) contains invalid characters."
+        log_error "The Name Server (SlowDNS domain) contains invalid characters."
         return 1
     }
 

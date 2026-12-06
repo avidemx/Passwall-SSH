@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=passwall-ssh
-PKG_VERSION:=7.0.1
+PKG_VERSION:=7.1.0
 PKG_MAINTAINER:=avidemx
 PKG_LICENSE:=MIT
 
@@ -10,20 +10,21 @@ include $(INCLUDE_DIR)/package.mk
 define Package/passwall-ssh
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=Passwall-SSH LuCI application with bundled SSH core and SlowDNS
-  DEPENDS:=+libopenssl +zlib +ca-bundle +curl +resolveip +kmod-tun +dnsproxy +ip-full +luci-compat +(mips||mipsel):libatomic
+  TITLE:=Passwall-SSH LuCI application with SSH, SlowDNS and UDP Custom
+  DEPENDS:=+libopenssl +libgnutls +zlib +ca-bundle +curl +resolveip +kmod-tun +dnsproxy +ip-full +luci-compat +(mips||mipsel):libatomic
 endef
 
 define Package/passwall-ssh/description
- LuCI application with regular SSH and SlowDNS transport modes. This single package
- bundles passwall-ssh-core and the libssh2 runtime library. OpenSSL and zlib
- remain normal OpenWrt runtime dependencies. SlowDNS uses the bundled DNSTT
- client; BadVPN tun2socks and DNSProxy provide router routing.
+ LuCI application with SSH, SlowDNS and UDP Custom transport.
+ UDP Custom binaries and ngtcp2 GnuTLS libraries are bundled for supported
+ OpenWrt 24.10 and 25.12 architectures. GnuTLS and OpenSSL remain normal
+ OpenWrt runtime dependencies.
 endef
 
 define Package/passwall-ssh/conffiles
 /etc/config/passwall-ssh
 /etc/config/passwall-ssh-slowdns
+/etc/config/passwall-ssh-udpcustom
 endef
 
 define Build/Compile
