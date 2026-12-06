@@ -35,7 +35,7 @@ local function write_file(path, data)
 end
 
 -- ==========================================
--- HELPER: DETEKSI OS & ARSITEKTUR LENGKAP
+-- HELPER: OS & ARCHITECTURE DETECTION
 -- ==========================================
 local function get_system_info()
     local sys = require "luci.sys"
@@ -111,7 +111,7 @@ function action_get_app_info()
 end
 
 -- ==========================================
--- BACA CACHE UPDATE & AUTO-CHECK DENGAN NOTIF
+-- READ UPDATE CACHE & BACKGROUND AUTO-CHECK
 -- ==========================================
 function action_get_update_status()
     local sys = require "luci.sys"
@@ -163,7 +163,7 @@ function action_get_update_status()
 end
 
 -- ==========================================
--- FUNGSI CHECK UPDATE
+-- BACKGROUND UPDATE CHECK
 -- ==========================================
 function do_background_update_check()
     local sys = require "luci.sys"
@@ -223,7 +223,7 @@ function action_do_app_update()
 
     if not is_local_file and not is_valid_http then
         luci.http.prepare_content("application/json")
-        luci.http.write_json({ status = "error", message = "URL update tidak valid" })
+        luci.http.write_json({ status = "error", message = "Invalid update URL" })
         return
     end
 
@@ -236,8 +236,9 @@ EXT='%s'
 PKG_FILE="/tmp/passwall_update_pkg.${EXT}"
 LOG_FILE="/tmp/etc/passwall-ssh.log"
 
+cd / || true
 mkdir -p /tmp/etc
-echo "=== [UPDATE] Memulai Proses Update ===" > "$LOG_FILE"
+echo "=== [UPDATE] Starting Update Process ===" > "$LOG_FILE"
 
 # 1. Download / Copy Package
 rm -f /tmp/passwall_update_pkg*
@@ -249,31 +250,48 @@ else
 fi
 
 if [ ! -s "$PKG_FILE" ]; then
-    echo "ERROR: Download gagal atau file kosong" >> "$LOG_FILE"
+    echo "ERROR: Download failed or file is empty" >> "$LOG_FILE"
     exit 1
 fi
 
-# 2. Backup Config Lama (passwall-ssh & passwall-ssh-slowdns jika ada) & Cek Status Aktif
-echo "Membackup konfigurasi..." >> "$LOG_FILE"
+# 2. Backup Existing Configuration & Check Active Status
+echo "Backing up configuration..." >> "$LOG_FILE"
 cp -f /etc/config/passwall-ssh /tmp/passwall-ssh.bak 2>/dev/null
 [ -f /etc/config/passwall-ssh-slowdns ] && cp -f /etc/config/passwall-ssh-slowdns /tmp/passwall-ssh-slowdns.bak 2>/dev/null
 ENABLED=$(uci -q get passwall-ssh.main.enabled || echo "0")
 SD_ENABLED=$(uci -q get passwall-ssh-slowdns.SlowDNS.enabled 2>/dev/null || echo "0")
 
-# 3. Stop Service Lama
-echo "Menghentikan service lama..." >> "$LOG_FILE"
+# 3. Stop Running Service
+echo "Stopping running service..." >> "$LOG_FILE"
 if [ -x "/etc/init.d/passwall-ssh" ]; then
     /etc/init.d/passwall-ssh stop >/dev/null 2>&1
     /etc/init.d/firewall restart >/dev/null 2>&1
 fi
 
-sleep 6
+sleep 3
 
-# 4. Install Package
-echo "Mengekstrak dan Menginstal Package..." >> "$LOG_FILE"
+# 4. Remove standalone udp-custom package if present to avoid file conflicts
+if [ "$EXT" = "apk" ] || command -v apk >/dev/null 2>&1; then
+    if apk info -e udp-custom >/dev/null 2>&1; then
+        echo "Removing standalone udp-custom package (now integrated)..." >> "$LOG_FILE"
+        apk del udp-custom >> "$LOG_FILE" 2>&1 || true
+    fi
+else
+    if opkg status udp-custom 2>/dev/null | grep -q "Status: install"; then
+        echo "Removing standalone udp-custom package (now integrated)..." >> "$LOG_FILE"
+        opkg remove udp-custom >> "$LOG_FILE" 2>&1 || true
+    fi
+fi
+
+# 5. Install Package
+echo "Extracting and installing package..." >> "$LOG_FILE"
 INSTALL_STATUS=0
 if [ "$EXT" = "apk" ] || command -v apk >/dev/null 2>&1; then
-    apk add --repositories-file /dev/null --no-network --allow-untrusted --force-overwrite "$PKG_FILE" >> "$LOG_FILE" 2>&1
+    APK_OPTS="--repositories-file /dev/null --no-network --allow-untrusted --force-overwrite"
+    if apk add --help 2>&1 | grep -q -- "--force-no-chroot"; then
+        APK_OPTS="$APK_OPTS --force-no-chroot"
+    fi
+    apk add $APK_OPTS "$PKG_FILE" >> "$LOG_FILE" 2>&1
     INSTALL_STATUS=$?
 else
     opkg install --force-overwrite "$PKG_FILE" >> "$LOG_FILE" 2>&1
@@ -282,18 +300,28 @@ fi
 
 if [ $INSTALL_STATUS -ne 0 ]; then
     if grep -q "Installing file to" "$LOG_FILE"; then
-        echo "Warning: Error pada script post-upgrade apk (127). Diabaikan karena file sukses terinstal." >> "$LOG_FILE"
+        echo "Warning: apk post-upgrade script returned error ($INSTALL_STATUS); ignored because files were installed successfully." >> "$LOG_FILE"
         INSTALL_STATUS=0
     else
-        echo "ERROR: Install gagal dengan kode $INSTALL_STATUS" >> "$LOG_FILE"
+        echo "ERROR: Package installation failed with exit code $INSTALL_STATUS" >> "$LOG_FILE"
         [ -f /tmp/passwall-ssh.bak ] && cp -f /tmp/passwall-ssh.bak /etc/config/passwall-ssh
         [ -f /tmp/passwall-ssh-slowdns.bak ] && cp -f /tmp/passwall-ssh-slowdns.bak /etc/config/passwall-ssh-slowdns
         exit 1
     fi
 fi
 
-# 5. Restore Config & Konversi ke Format Profil Baru
-echo "Mengembalikan dan mengonversi konfigurasi..." >> "$LOG_FILE"
+# 6. Apply new init.d script if apk/opkg saved it as .apk-new / -opkg
+if [ -f /etc/init.d/passwall-ssh.apk-new ]; then
+    mv -f /etc/init.d/passwall-ssh.apk-new /etc/init.d/passwall-ssh
+    chmod +x /etc/init.d/passwall-ssh
+fi
+if [ -f /etc/init.d/passwall-ssh-opkg ]; then
+    mv -f /etc/init.d/passwall-ssh-opkg /etc/init.d/passwall-ssh
+    chmod +x /etc/init.d/passwall-ssh
+fi
+
+# 7. Restore Configuration & Migrate to Unified Profile Format
+echo "Restoring and migrating configuration..." >> "$LOG_FILE"
 if [ -f /tmp/passwall-ssh.bak ]; then
     cp -f /tmp/passwall-ssh.bak /etc/config/passwall-ssh
     rm -f /tmp/passwall-ssh.bak
@@ -307,26 +335,24 @@ if [ -x /usr/share/passwall-ssh/migrate-config.sh ]; then
     sh /usr/share/passwall-ssh/migrate-config.sh >> "$LOG_FILE" 2>&1 || true
 fi
 
-# Baca ulang status enabled setelah migrasi
+# Re-read enabled status after migration
 ENABLED=$(uci -q get passwall-ssh.main.enabled || echo "0")
-
-# Menghapus file cache status notifikasi supaya tombol menghilang
 rm -f /etc/passwall-ssh_update.json
 
-# 6. Bersihkan cache & sisa file package config lama
+# 8. Clean up caches & leftover package config files
 rm -f "$PKG_FILE" /tmp/do_pw_update.sh \
     /etc/config/passwall-ssh-opkg /etc/config/passwall-ssh.apk-new \
     /etc/config/passwall-ssh-slowdns-opkg /etc/config/passwall-ssh-slowdns.apk-new
 rm -rf /tmp/luci-indexcache /tmp/luci-modulecache /tmp/luci-indexcache.*
 
-# 7. Start kembali jika sebelumnya aktif
+# 9. Restart service if it was previously enabled
 if { [ "$ENABLED" = "1" ] || [ "$SD_ENABLED" = "1" ]; } && [ -x "/etc/init.d/passwall-ssh" ]; then
-    echo "Menjalankan ulang service..." >> "$LOG_FILE"
+    echo "Restarting service..." >> "$LOG_FILE"
     /etc/init.d/passwall-ssh enable >/dev/null 2>&1
     /etc/init.d/passwall-ssh restart >/dev/null 2>&1 &
 fi
 
-echo "=== [UPDATE] Berhasil Diselesaikan ===" >> "$LOG_FILE"
+echo "=== [UPDATE] Update Completed Successfully ===" >> "$LOG_FILE"
 exit 0
 ]], dl_url, ext)
 
@@ -336,7 +362,7 @@ exit 0
         f:close()
     else
         luci.http.prepare_content("application/json")
-        luci.http.write_json({ status = "error", message = "Gagal membuat script update" })
+        luci.http.write_json({ status = "error", message = "Failed to create update script" })
         return
     end
 
@@ -346,7 +372,7 @@ exit 0
     if ret == 0 then
         luci.http.write_json({ status = "success" })
     else
-        luci.http.write_json({ status = "error", message = "Update gagal. Silahkan periksa Log." })
+        luci.http.write_json({ status = "error", message = "Update failed. Please check the Log tab." })
     end
 end
 
@@ -359,8 +385,8 @@ function action_check_services()
     local active_mode = "ssh"
     local active_profile = "No Profile"
     if active_profile_id and active_profile_id ~= "" and uci:get("passwall-ssh", active_profile_id) then
-       active_mode = uci:get("passwall-ssh", active_profile_id, "type") or "ssh"
-       active_profile = uci:get("passwall-ssh", active_profile_id, "alias") or active_profile_id
+        active_mode = uci:get("passwall-ssh", active_profile_id, "type") or "ssh"
+        active_profile = uci:get("passwall-ssh", active_profile_id, "alias") or active_profile_id
     end
 
     sys.exec("mkdir -p /tmp/state/passwall-ssh")
