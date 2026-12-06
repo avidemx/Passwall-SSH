@@ -253,12 +253,12 @@ if [ ! -s "$PKG_FILE" ]; then
     exit 1
 fi
 
-# 2. Backup Config Settingan & Cek Status Aktif
+# 2. Backup Config Lama (passwall-ssh & passwall-ssh-slowdns jika ada) & Cek Status Aktif
 echo "Membackup konfigurasi..." >> "$LOG_FILE"
 cp -f /etc/config/passwall-ssh /tmp/passwall-ssh.bak 2>/dev/null
-cp -f /etc/config/passwall-ssh-slowdns /tmp/passwall-ssh-slowdns.bak 2>/dev/null
+[ -f /etc/config/passwall-ssh-slowdns ] && cp -f /etc/config/passwall-ssh-slowdns /tmp/passwall-ssh-slowdns.bak 2>/dev/null
 ENABLED=$(uci -q get passwall-ssh.main.enabled || echo "0")
-SD_ENABLED=$(uci -q get passwall-ssh-slowdns.SlowDNS.enabled || echo "0")
+SD_ENABLED=$(uci -q get passwall-ssh-slowdns.SlowDNS.enabled 2>/dev/null || echo "0")
 
 # 3. Stop Service Lama
 echo "Menghentikan service lama..." >> "$LOG_FILE"
@@ -292,8 +292,8 @@ if [ $INSTALL_STATUS -ne 0 ]; then
     fi
 fi
 
-# 5. Restore Config & Hapus Notifikasi
-echo "Mengembalikan konfigurasi..." >> "$LOG_FILE"
+# 5. Restore Config & Konversi ke Format Profil Baru
+echo "Mengembalikan dan mengonversi konfigurasi..." >> "$LOG_FILE"
 if [ -f /tmp/passwall-ssh.bak ]; then
     cp -f /tmp/passwall-ssh.bak /etc/config/passwall-ssh
     rm -f /tmp/passwall-ssh.bak
@@ -303,11 +303,20 @@ if [ -f /tmp/passwall-ssh-slowdns.bak ]; then
     rm -f /tmp/passwall-ssh-slowdns.bak
 fi
 
+if [ -x /usr/share/passwall-ssh/migrate-config.sh ]; then
+    sh /usr/share/passwall-ssh/migrate-config.sh >> "$LOG_FILE" 2>&1 || true
+fi
+
+# Baca ulang status enabled setelah migrasi
+ENABLED=$(uci -q get passwall-ssh.main.enabled || echo "0")
+
 # Menghapus file cache status notifikasi supaya tombol menghilang
 rm -f /etc/passwall-ssh_update.json
 
-# 6. Bersihkan cache
-rm -f "$PKG_FILE" /tmp/do_pw_update.sh /etc/config/passwall-ssh-opkg /etc/config/passwall-ssh.apk-new
+# 6. Bersihkan cache & sisa file package config lama
+rm -f "$PKG_FILE" /tmp/do_pw_update.sh \
+    /etc/config/passwall-ssh-opkg /etc/config/passwall-ssh.apk-new \
+    /etc/config/passwall-ssh-slowdns-opkg /etc/config/passwall-ssh-slowdns.apk-new
 rm -rf /tmp/luci-indexcache /tmp/luci-modulecache /tmp/luci-indexcache.*
 
 # 7. Start kembali jika sebelumnya aktif
@@ -343,42 +352,55 @@ end
 
 function action_check_services()
     local sys = require "luci.sys"
+    local fs = require "nixio.fs"
     local uci = require "luci.model.uci".cursor()
 
     local active_profile_id = uci:get("passwall-ssh", "main", "selected_profile")
+    local active_mode = "ssh"
     local active_profile = "No Profile"
-
-    if active_profile_id and active_profile_id ~= "" then
-        active_profile = uci:get("passwall-ssh", active_profile_id, "alias") or active_profile_id
+    if active_profile_id and active_profile_id ~= "" and uci:get("passwall-ssh", active_profile_id) then
+       active_mode = uci:get("passwall-ssh", active_profile_id, "type") or "ssh"
+       active_profile = uci:get("passwall-ssh", active_profile_id, "alias") or active_profile_id
     end
 
     sys.exec("mkdir -p /tmp/state/passwall-ssh")
-    local core = sys.call("pidof badvpn-tun2socks >/dev/null 2>&1") == 0 and "1" or "0"
+    local core_pid = sys.exec("pidof passwall-ssh-core 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
+    if core_pid == "" and active_mode == "udpcustom" then
+        local uc_pid = read_file("/var/run/passwall-ssh-udpcustom/udp-custom.pid")
+        if uc_pid:match("^%d+$") and fs.stat("/proc/" .. uc_pid, "type") == "dir" then
+            core_pid = uc_pid
+        else
+            core_pid = sys.exec("pidof udp-custom 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
+        end
+    end
+    local tun_pid = sys.exec("pidof badvpn-tun2socks 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
+    if tun_pid == "" then
+        local t_pid = read_file("/var/run/passwall-ssh-tun2socks.pid")
+        if t_pid:match("^%d+$") and fs.stat("/proc/" .. t_pid, "type") == "dir" then
+            tun_pid = t_pid
+        end
+    end
+    local iface = "tun0"
+    local iface_up = sys.call("ip link show tun0 >/dev/null 2>&1") == 0
+    local core = (core_pid ~= "" and tun_pid ~= "" and iface_up) and "1" or "0"
     local service_state = read_file("/tmp/etc/passwall-ssh.state")
     if service_state == "" then service_state = "STOPPED" end
-    local iface = "tun0"
-    local rx = "0"
-    local tx = "0"
-    local start_time = "0"
+    local rx, tx, start_time = "0", "0", "0"
 
     if core == "1" then
         local cur_rx = read_file("/sys/class/net/" .. iface .. "/statistics/rx_bytes")
         local cur_tx = read_file("/sys/class/net/" .. iface .. "/statistics/tx_bytes")
         if cur_rx ~= "" then rx = cur_rx end
         if cur_tx ~= "" then tx = cur_tx end
-
         write_file("/tmp/state/passwall-ssh/current_rx", rx)
         write_file("/tmp/state/passwall-ssh/current_tx", tx)
 
-        local pid = sys.exec("pidof badvpn-tun2socks | awk '{print $1}' 2>/dev/null"):gsub("%s+", "")
-        if pid ~= "" then
-            start_time = sys.exec("stat -c %Y /proc/" .. pid .. " 2>/dev/null"):gsub("%s+", "")
-            if start_time == "" or not tonumber(start_time) then
-                local cmd = "awk -v btime=$(awk '/btime/ {print $2}' /proc/stat) '{print btime + int($22 / 100)}' /proc/" .. pid .. "/stat 2>/dev/null"
-                start_time = sys.exec(cmd):gsub("%s+", "")
-            end
-            if start_time == "" or not tonumber(start_time) then start_time = "0" end
+        start_time = sys.exec("stat -c %Y /proc/" .. core_pid .. " 2>/dev/null"):gsub("%s+", "")
+        if start_time == "" or not tonumber(start_time) then
+            local cmd = "awk -v btime=$(awk '/btime/ {print $2}' /proc/stat) '{print btime + int($22 / 100)}' /proc/" .. core_pid .. "/stat 2>/dev/null"
+            start_time = sys.exec(cmd):gsub("%s+", "")
         end
+        if start_time == "" or not tonumber(start_time) then start_time = "0" end
 
         if start_time ~= "0" and tonumber(start_time) then
             local current_duration = os.time() - tonumber(start_time)
@@ -390,11 +412,9 @@ function action_check_services()
         if check_rx ~= "" and check_rx ~= "0" then
             local check_tx = read_file("/tmp/state/passwall-ssh/current_tx")
             local check_conn = read_file("/tmp/state/passwall-ssh/current_conn")
-
             write_file("/usr/share/passwall-ssh/last_rx", check_rx)
             write_file("/usr/share/passwall-ssh/last_tx", check_tx)
             write_file("/usr/share/passwall-ssh/last_conn", check_conn)
-
             os.remove("/tmp/state/passwall-ssh/current_rx")
             os.remove("/tmp/state/passwall-ssh/current_tx")
             os.remove("/tmp/state/passwall-ssh/current_conn")
@@ -404,46 +424,43 @@ function action_check_services()
     local last_rx = read_file("/usr/share/passwall-ssh/last_rx")
     local last_tx = read_file("/usr/share/passwall-ssh/last_tx")
     local last_conn = read_file("/usr/share/passwall-ssh/last_conn")
-
     if last_rx == "" then last_rx = "0" end
     if last_tx == "" then last_tx = "0" end
     if last_conn == "" then last_conn = "0" end
 
-local function get_local_ip_info(sys)
-    local route_out = sys.exec([[ip route 2>/dev/null | awk '/^default/ {
-        src=""; dev="";
-        for(i=1;i<=NF;i++) {
-            if($i=="src") src=$(i+1);
-            if($i=="dev") dev=$(i+1);
+    local function get_local_ip_info(sys_mod)
+        local route_out = sys_mod.exec([[ip route 2>/dev/null | awk '/^default/ {
+            src=""; dev="";
+            for(i=1;i<=NF;i++) {
+                if($i=="src") src=$(i+1);
+                if($i=="dev") dev=$(i+1);
+            }
+            if(dev!="tun0" && (src!="" || dev!="")) { print src "|" dev; found=1; exit }
+            if(!fallback && (src!="" || dev!="")) fallback=src "|" dev;
         }
-        if(dev!="tun0" && (src!="" || dev!="")) { print src "|" dev; found=1; exit }
-        if(!fallback && (src!="" || dev!="")) fallback=src "|" dev;
-    }
-    END { if(!found && fallback!="") print fallback }']]) or ""
-    route_out = route_out:gsub("[\r\n]+", "")
-    local src_ip, dev = route_out:match("^([^|]*)|([^|]*)$")
-    src_ip = (src_ip or ""):gsub("%s+", "")
-    dev = (dev or ""):gsub("%s+", "")
+        END { if(!found && fallback!="") print fallback }']]) or ""
+        route_out = route_out:gsub("[\r\n]+", "")
+        local src_ip, dev = route_out:match("^([^|]*)|([^|]*)$")
+        src_ip = (src_ip or ""):gsub("%s+", "")
+        dev = (dev or ""):gsub("%s+", "")
 
-    if src_ip == "" and dev ~= "" and dev:match("^[%w%.%-_]+$") then
-        src_ip = (sys.exec("ip -4 addr show dev '" .. dev .. "' 2>/dev/null | awk '/inet / {split($2,a,\"/\"); print a[1]; exit}'") or ""):gsub("%s+", "")
-    end
+        if src_ip == "" and dev ~= "" and dev:match("^[%w%.%-_]+$") then
+            src_ip = (sys_mod.exec("ip -4 addr show dev '" .. dev .. "' 2>/dev/null | awk '/inet / {split($2,a,\"/\"); print a[1]; exit}'") or ""):gsub("%s+", "")
+        end
 
-    if src_ip ~= "" and dev ~= "" then
-        return src_ip .. " (" .. dev .. ")"
-    elseif src_ip ~= "" then
-        return src_ip
-    elseif dev ~= "" then
-        return dev
-    else
+        if src_ip ~= "" and dev ~= "" then
+            return src_ip .. " (" .. dev .. ")"
+        elseif src_ip ~= "" then
+            return src_ip
+        elseif dev ~= "" then
+            return dev
+        end
         return "Offline"
     end
-end
 
-local local_ip_info = get_local_ip_info(sys):gsub(",", "")
-
+    local local_ip_info = get_local_ip_info(sys):gsub(",", "")
     luci.http.prepare_content("text/plain")
-    luci.http.write(core .. ",0,0," .. active_profile .. "," .. rx .. "," .. tx .. "," .. start_time .. "," .. last_conn .. "," .. last_rx .. "," .. last_tx .. "," .. service_state .. "," .. local_ip_info)
+    luci.http.write(core .. ",0,0," .. active_profile .. "," .. rx .. "," .. tx .. "," .. start_time .. "," .. last_conn .. "," .. last_rx .. "," .. last_tx .. "," .. service_state .. "," .. local_ip_info .. "," .. active_mode)
 end
 
 function action_check_conn()
@@ -470,18 +487,52 @@ function action_check_conn()
     luci.http.write("Failed")
 end
 
+local function escape_log_line(value)
+    value = tostring(value or "")
+    value = value:gsub("&", "&amp;")
+    value = value:gsub("<", "&lt;")
+    value = value:gsub(">", "&gt;")
+    return value
+end
+
 function action_get_log()
     local logfile = "/tmp/etc/passwall-ssh.log"
     local f = io.open(logfile, "r")
+    local data = ""
     if f then
-        local data = f:read("*all")
+        data = f:read("*all") or ""
         f:close()
-        luci.http.prepare_content("text/plain")
-        luci.http.write(data)
-    else
-        luci.http.prepare_content("text/plain")
-        luci.http.write("Loading...")
     end
+
+    local uci = require("luci.model.uci").cursor()
+    local active_id = uci:get("passwall-ssh", "main", "selected_profile") or ""
+    local active_mode = (active_id ~= "") and (uci:get("passwall-ssh", active_id, "type") or "ssh") or "ssh"
+    local debug_log = uci:get("passwall-ssh", "main", "debug_log") or "0"
+    if debug_log == "1" and active_mode == "udpcustom" then
+        local corelog = io.open("/var/run/passwall-ssh-udpcustom/udp-custom.log", "r")
+        if corelog then
+            local lines = {}
+            for line in corelog:lines() do
+                lines[#lines + 1] = line
+                if #lines > 100 then
+                    table.remove(lines, 1)
+                end
+            end
+            corelog:close()
+
+            if #lines > 0 then
+                local escaped_lines = {}
+                for i = 1, #lines do
+                    escaped_lines[i] = escape_log_line(lines[i])
+                end
+                data = data .. "\nUDP Custom core output (last 100 lines):\n"
+                    .. table.concat(escaped_lines, "\n")
+            end
+        end
+    end
+
+    luci.http.prepare_content("text/plain")
+    luci.http.write(data ~= "" and data or "Loading...")
 end
 
 function action_check_ip()
@@ -505,6 +556,7 @@ end
 function action_clear_log()
     local sys = require "luci.sys"
     sys.exec("mkdir -p /tmp/etc && : > /tmp/etc/passwall-ssh.log")
+    sys.exec(": > /var/run/passwall-ssh-udpcustom/udp-custom.log 2>/dev/null")
     luci.http.prepare_content("text/plain")
     luci.http.write("OK")
 end

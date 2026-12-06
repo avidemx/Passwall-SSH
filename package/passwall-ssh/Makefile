@@ -1,9 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=passwall-ssh
-PKG_VERSION:=6.1.1
-PKG_RELEASE:=1
-
+PKG_VERSION:=7.1.0
 PKG_MAINTAINER:=avidemx
 PKG_LICENSE:=MIT
 
@@ -12,17 +10,21 @@ include $(INCLUDE_DIR)/package.mk
 define Package/passwall-ssh
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=SSH Tunnel Client with Stunnel and BadVPN-tun2socks
-  DEPENDS:=+sshpass +curl +resolveip +openssh-client +stunnel +kmod-tun +dnsproxy +ip-full +lua +luasocket +luci-compat
+  TITLE:=Passwall-SSH LuCI application with SSH, SlowDNS and UDP Custom
+  DEPENDS:=+libopenssl +libgnutls +zlib +ca-bundle +curl +resolveip +kmod-tun +dnsproxy +ip-full +luci-compat +(mips||mipsel):libatomic
 endef
 
 define Package/passwall-ssh/description
-  SSH Tunnel Client with Stunnel and BadVPN-tun2socks.
+ LuCI application with SSH, SlowDNS and UDP Custom transport.
+ UDP Custom binaries and ngtcp2 GnuTLS libraries are bundled for supported
+ OpenWrt 24.10 and 25.12 architectures. GnuTLS and OpenSSL remain normal
+ OpenWrt runtime dependencies.
 endef
 
 define Package/passwall-ssh/conffiles
 /etc/config/passwall-ssh
 /etc/config/passwall-ssh-slowdns
+/etc/config/passwall-ssh-udpcustom
 endef
 
 define Build/Compile
@@ -35,36 +37,10 @@ define Package/passwall-ssh/install
 	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/controller
 	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/model/cbi/passwall-ssh
 	$(INSTALL_DIR) $(1)/usr/share/passwall-ssh
-	
 	$(CP) ./files/* $(1)/
-	
-	chmod 0755 $(1)/etc/init.d/passwall-ssh 2>/dev/null || true
-	chmod 0755 $(1)/usr/bin/* 2>/dev/null || true
-	chmod 0755 $(1)/usr/share/passwall-ssh/*.sh 2>/dev/null || true
-endef
-
-define Package/passwall-ssh/postinst
-#!/bin/sh
-[ -n "$${IPKG_INSTROOT}" ] && exit 0
-
-/etc/init.d/stunnel stop >/dev/null 2>&1 || true
-/etc/init.d/dnsproxy stop >/dev/null 2>&1 || true
-/etc/init.d/stunnel disable >/dev/null 2>&1 || true
-/etc/init.d/dnsproxy disable >/dev/null 2>&1 || true
-
-exit 0
-endef
-
-define Package/passwall-ssh/prerm
-#!/bin/sh
-[ -n "$${IPKG_INSTROOT}" ] && exit 0
-
-/etc/init.d/stunnel disable >/dev/null 2>&1 || true
-/etc/init.d/dnsproxy disable >/dev/null 2>&1 || true
-/etc/init.d/stunnel stop >/dev/null 2>&1 || true
-/etc/init.d/dnsproxy stop >/dev/null 2>&1 || true
-
-exit 0
+	[ ! -d $(1)/usr/bin ] || chmod 0755 $(1)/usr/bin/*
+	chmod 0755 $(1)/etc/init.d/passwall-ssh
+	chmod 0755 $(1)/usr/share/passwall-ssh/*.sh
 endef
 
 $(eval $(call BuildPackage,passwall-ssh))

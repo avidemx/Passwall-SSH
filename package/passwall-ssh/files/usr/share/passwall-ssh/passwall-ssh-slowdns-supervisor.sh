@@ -1,11 +1,9 @@
 #!/bin/sh
-# Experimental Passwall-SSH SlowDNS backend.
-# DNSTT Go client -> local SSH SOCKS -> badvpn-tun2socks.
-# Independent from passwall-ssh-http.lua. The LAN routing block mirrors the
-# already validated SlowDNS supervisor.
+# Passwall-SSH SlowDNS backend.
+# SlowDNS (DNSTT) client -> local SSH SOCKS -> badvpn-tun2socks.
 
-UCI_PACKAGE="passwall-ssh-slowdns"
-UCI_SECTION="SlowDNS"
+UCI_PACKAGE="passwall-ssh"
+UCI_SECTION="$(uci -q get passwall-ssh.main.selected_profile 2>/dev/null)"
 RUN="/var/run/passwall-ssh-slowdns"
 STATUS="/tmp/etc/passwall-ssh.state"
 LOG="/tmp/etc/passwall-ssh.log"
@@ -16,6 +14,8 @@ DNSTT_LOG="$RUN/dnstt.log"
 DNSTT_BIN="/usr/bin/dnstt-client"
 DNSTT_LOCAL_PORT="2222"
 DNSTT_LOCAL_ADDR="127.0.0.1:$DNSTT_LOCAL_PORT"
+DNSTT_NOISE_TIMEOUT="20s"
+DNSTT_START_TIMEOUT=25
 
 TUN_DEV="tun0"
 TUN_IP="172.25.0.1/30"
@@ -29,7 +29,7 @@ TUN_CREATED="$RUN/tun.created"
 RP_FILTER_BACKUP="$RUN/rp_filter.all"
 
 # Keep the same routing identifiers as Passwall-SSH (passwall-ssh.sh).
-# The DNS resolver is explicitly bypassed so DNSTT UDP/53 never loops into tun0.
+# The DNS resolver is explicitly bypassed so SlowDNS UDP/53 never loops into tun0.
 ROUTE_TABLE="100"
 ROUTE_MARK="1"
 ROUTE_PREF="11530"
@@ -46,7 +46,7 @@ rm -f /tmp/etc/passwall-ssh-slowdns-dnstt.log /tmp/etc/passwall-ssh-slowdns-rout
 SSH_PID=""
 DNSTT_PID=""
 STOPPING=0
-SSH_AUTH_TIMEOUT=10
+SSH_AUTH_TIMEOUT=20
 SSH_TIMEOUT_LIMIT=10
 SSH_TIMEOUT_COUNT=0
 AUTO_STOP=0
@@ -129,30 +129,54 @@ valid_port() {
 }
 
 read_config() {
-    DNS_TRANSPORT=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.DNS_TRANSPORT" 2>/dev/null)
-    DNS_RESOLVER=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.DNS_RESOLVER" 2>/dev/null)
-    _legacy_dns_ip=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.DNS_UDP_IP" 2>/dev/null)
-    DNS_QTYPE=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.Type_DNS" 2>/dev/null)
-    DNSTT_DOMAIN=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.DNSTT_DOMAIN" 2>/dev/null)
-    DNSTT_SERVER_PUBLIC_KEY=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.DNSTT_SERVER_PUBLIC_KEY" 2>/dev/null)
-    SSH_USERNAME=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.SSH_USERNAME" 2>/dev/null)
-    SSH_PASSWORD=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.SSH_PASSWORD" 2>/dev/null)
+    UCI_SECTION=$(uci -q get "$UCI_PACKAGE.main.selected_profile" 2>/dev/null)
     CONFIG_ERROR=""
+    if [ -z "$UCI_SECTION" ] || ! uci -q show "$UCI_PACKAGE.$UCI_SECTION" >/dev/null 2>&1; then
+        CONFIG_ERROR="No SlowDNS profile selected or profile not found"
+        return 1
+    fi
+    _ptype=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.type" 2>/dev/null)
+    if [ "$_ptype" != "slowdns" ]; then
+        CONFIG_ERROR="Selected profile ($UCI_SECTION) is not a SlowDNS profile"
+        return 1
+    fi
+
+    DNS_TRANSPORT=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dns_transport" 2>/dev/null)
+    DNS_RESOLVER=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dns_resolver" 2>/dev/null)
+    _legacy_dns_ip=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.DNS_UDP_IP" 2>/dev/null)
+    DNS_QTYPE=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.type_dns" 2>/dev/null)
+    DNSTT_DOMAIN=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dnstt_domain" 2>/dev/null)
+    DNSTT_SERVER_PUBLIC_KEY=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dnstt_server_public_key" 2>/dev/null)
+    SSH_USERNAME=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.username" 2>/dev/null)
+    SSH_PASSWORD=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.password" 2>/dev/null)
 
     [ -n "$DNS_TRANSPORT" ] || DNS_TRANSPORT="UDP"
-    DNS_TRANSPORT=$(printf '%s' "$DNS_TRANSPORT" | tr '[:lower:]' '[:upper:]')
+    DNS_TRANSPORT=$(printf '%s' "$DNS_TRANSPORT" | tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="$_legacy_dns_ip"
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="1.1.1.1"
     [ -n "$DNS_QTYPE" ] || DNS_QTYPE="AUTO"
 
     case "$DNS_TRANSPORT" in
         UDP)
-            ipv4_ok "$DNS_RESOLVER" || {
-                CONFIG_ERROR="Resolver UDP harus berupa alamat IPv4 yang valid"
+            case "$DNS_RESOLVER" in
+                *:*)
+                    DNS_RESOLVER_HOST=${DNS_RESOLVER%:*}
+                    DNS_UDP_PORT=${DNS_RESOLVER##*:}
+                    ;;
+                *)
+                    DNS_RESOLVER_HOST="$DNS_RESOLVER"
+                    DNS_UDP_PORT="53"
+                    ;;
+            esac
+            ipv4_ok "$DNS_RESOLVER_HOST" || {
+                CONFIG_ERROR="UDP resolver must be a valid IPv4 address (optional :port)"
                 return 1
             }
-            DNS_RESOLVER_HOST="$DNS_RESOLVER"
-            DNS_UDP_PORT="53"
+            valid_port "$DNS_UDP_PORT" || {
+                CONFIG_ERROR="UDP port must be between 1 and 65535"
+                return 1
+            }
+            DNS_RESOLVER="$DNS_RESOLVER_HOST:$DNS_UDP_PORT"
             case "$DNS_QTYPE" in
                 AUTO|auto) DNS_QTYPE="auto" ;;
                 NS|ns) DNS_QTYPE="ns" ;;
@@ -162,7 +186,7 @@ read_config() {
                 NULL|null) DNS_QTYPE="null" ;;
                 SRV|srv) DNS_QTYPE="srv" ;;
                 *)
-                    CONFIG_ERROR="QTYPE tidak didukung: $DNS_QTYPE"
+                    CONFIG_ERROR="Unsupported QTYPE: $DNS_QTYPE"
                     return 1
                     ;;
             esac
@@ -171,7 +195,7 @@ read_config() {
             case "$DNS_RESOLVER" in
                 https://*) ;;
                 *)
-                    CONFIG_ERROR="Resolver DoH harus berupa URL HTTPS lengkap"
+                    CONFIG_ERROR="DoH resolver must be a complete HTTPS URL"
                     return 1
                     ;;
             esac
@@ -181,7 +205,7 @@ read_config() {
             _authority=${_authority%%#*}
             DNS_RESOLVER_HOST=${_authority%%:*}
             printf '%s\n' "$DNS_RESOLVER_HOST" | grep -qE '^[A-Za-z0-9.-]+$' || {
-                CONFIG_ERROR="URL DoH mengandung nama host yang tidak valid"
+                CONFIG_ERROR="DoH URL contains an invalid hostname"
                 return 1
             }
             DNS_UDP_PORT="443"
@@ -189,7 +213,7 @@ read_config() {
                 *:*)
                     _port=${_authority##*:}
                     valid_port "$_port" || {
-                        CONFIG_ERROR="Port pada URL DoH harus antara 1 sampai 65535"
+                        CONFIG_ERROR="DoH URL port must be between 1 and 65535"
                         return 1
                     }
                     DNS_UDP_PORT="$_port"
@@ -209,68 +233,68 @@ read_config() {
                     ;;
             esac
             printf '%s\n' "$DNS_RESOLVER_HOST" | grep -qE '^[A-Za-z0-9.-]+$' || {
-                CONFIG_ERROR="Resolver DoT harus berupa hostname atau IPv4 (dengan port opsional)"
+                CONFIG_ERROR="DoT resolver must be a hostname or IPv4 address (optional :port)"
                 return 1
             }
             valid_port "$DNS_UDP_PORT" || {
-                CONFIG_ERROR="Port DoT harus antara 1 sampai 65535"
+                CONFIG_ERROR="DoT port must be between 1 and 65535"
                 return 1
             }
             ;;
         *)
-            CONFIG_ERROR="Transport DNS tidak didukung: $DNS_TRANSPORT"
+            CONFIG_ERROR="Unsupported DNS transport: $DNS_TRANSPORT"
             return 1
             ;;
     esac
 
     DNS_RESOLVER_IPS=$(resolve_ipv4_list "$DNS_RESOLVER_HOST") || {
-        CONFIG_ERROR="Gagal meresolve endpoint DNS '$DNS_RESOLVER_HOST' ke alamat IPv4"
+        CONFIG_ERROR="Failed to resolve DNS endpoint '$DNS_RESOLVER_HOST' to an IPv4 address"
         return 1
     }
     DNS_UDP_IP=$(printf '%s\n' "$DNS_RESOLVER_IPS" | head -n 1)
     ipv4_ok "$DNS_UDP_IP" || {
-        CONFIG_ERROR="Endpoint DNS tidak memiliki alamat IPv4 yang valid"
+        CONFIG_ERROR="DNS endpoint has no valid IPv4 address"
         return 1
     }
 
     [ -n "$DNSTT_DOMAIN" ] || {
-        CONFIG_ERROR="Name Server (domain DNSTT) belum diisi"
+        CONFIG_ERROR="Name Server (SlowDNS domain) is required"
         return 1
     }
     printf '%s\n' "$DNSTT_DOMAIN" | grep -qE '^[A-Za-z0-9.-]+$' || {
-        CONFIG_ERROR="Name Server (domain DNSTT) mengandung karakter yang tidak valid"
+        CONFIG_ERROR="Name Server (SlowDNS domain) contains invalid characters"
         return 1
     }
 
     [ -n "$DNSTT_SERVER_PUBLIC_KEY" ] || {
-        CONFIG_ERROR="Public Key server DNSTT belum diisi"
+        CONFIG_ERROR="SlowDNS server Public Key is required"
         return 1
     }
     case "$DNSTT_SERVER_PUBLIC_KEY" in
         /*)
             [ -r "$DNSTT_SERVER_PUBLIC_KEY" ] || {
-                CONFIG_ERROR="File Public Key tidak ditemukan atau tidak dapat dibaca"
+                CONFIG_ERROR="Public Key file was not found or is not readable"
                 return 1
             }
             ;;
         *)
             printf '%s' "$DNSTT_SERVER_PUBLIC_KEY" | grep -qE '^[[:xdigit:]]{64}$' || {
-                CONFIG_ERROR="Public Key harus berupa path file absolut atau 64 karakter heksadesimal"
+                CONFIG_ERROR="Public Key must be an absolute file path or a 64-character hex string"
                 return 1
             }
             ;;
     esac
 
     [ -n "$SSH_USERNAME" ] || {
-        CONFIG_ERROR="Username SSH belum diisi"
+        CONFIG_ERROR="SSH Username is required"
         return 1
     }
     printf '%s\n' "$SSH_USERNAME" | grep -qE '^[A-Za-z0-9._-]+$' || {
-        CONFIG_ERROR="Username SSH mengandung karakter yang tidak valid"
+        CONFIG_ERROR="SSH Username contains invalid characters"
         return 1
     }
     [ -n "$SSH_PASSWORD" ] || {
-        CONFIG_ERROR="Password SSH belum diisi"
+        CONFIG_ERROR="SSH Password is required"
         return 1
     }
 
@@ -368,24 +392,24 @@ cleanup_fw4() {
 setup_fw4() {
     nft add chain inet fw4 "$FW_CHAIN" 2>/dev/null
     if ! nft flush chain inet fw4 "$FW_CHAIN" 2>/dev/null; then
-        log_error "Gagal menyiapkan chain firewall $FW_CHAIN."
+        log_error "Failed to prepare firewall chain $FW_CHAIN."
         return 1
     fi
 
     # MSS clamping must come before accept rules so matching SYN packets reach it.
     if ! nft add rule inet fw4 "$FW_CHAIN" oifname "$TUN_DEV" tcp flags syn tcp option maxseg size set rt mtu; then
-        log_warning "MSS clamping tidak didukung oleh fw4."
+        log_warning "MSS clamping is not supported by fw4."
     fi
 
     if ! nft add rule inet fw4 "$FW_CHAIN" iifname "$LAN_IF" oifname "$TUN_DEV" accept ||
        ! nft add rule inet fw4 "$FW_CHAIN" iifname "$TUN_DEV" oifname "$LAN_IF" accept; then
-        log_error "Gagal menambahkan aturan forwarding firewall."
+        log_error "Failed to add firewall forwarding rules."
         return 1
     fi
 
     if ! nft -a list chain inet fw4 forward 2>/dev/null | grep -q "jump $FW_CHAIN"; then
         if ! nft insert rule inet fw4 forward jump "$FW_CHAIN"; then
-            log_error "Gagal menautkan $FW_CHAIN ke chain forward fw4."
+            log_error "Failed to link $FW_CHAIN to fw4 forward chain."
             return 1
         fi
     fi
@@ -393,7 +417,7 @@ setup_fw4() {
     if ! nft -a list chain inet fw4 srcnat 2>/dev/null |
          grep -q "oifname \"$TUN_DEV\" masquerade"; then
         if ! nft add rule inet fw4 srcnat oifname "$TUN_DEV" masquerade; then
-            log_error "Gagal menambahkan aturan masquerade untuk $TUN_DEV."
+            log_error "Failed to add masquerade rule for $TUN_DEV."
             return 1
         fi
     fi
@@ -502,19 +526,19 @@ EOF
 
 start_routing() {
     if [ ! -x "$TUN2SOCKS_BIN" ]; then
-        log_error "$TUN2SOCKS_BIN tidak ditemukan atau tidak executable."
+        log_error "$TUN2SOCKS_BIN was not found or is not executable."
         return 1
     fi
     if ! command -v nft >/dev/null 2>&1 || ! command -v ip >/dev/null 2>&1; then
-        log_error "Perintah 'nft' atau 'ip' tidak ditemukan."
+        log_error "'nft' or 'ip' command was not found."
         return 1
     fi
     if [ -z "$DNS_RESOLVER_IPS" ]; then
-        log_error "Alamat IPv4 resolver DNS tidak tersedia. Routing dibatalkan untuk mencegah loop."
+        log_error "DNS resolver IPv4 address is unavailable. Routing aborted to prevent a loop."
         return 1
     fi
     if ip link show "$TUN_DEV" >/dev/null 2>&1; then
-        log_error "Interface $TUN_DEV sedang digunakan layanan lain (Passwall/OpenVPN). Hentikan layanan tersebut terlebih dahulu."
+        log_error "Interface $TUN_DEV is already in use by another service. Please stop it first."
         return 1
     fi
 
@@ -528,33 +552,33 @@ start_routing() {
         return 1
     fi
     if ! port_listening "$SOCKS_PORT"; then
-        log_error "Proxy SOCKS5 di $SOCKS_ADDR tidak aktif."
+        log_error "SOCKS5 proxy on $SOCKS_ADDR is not listening."
         return 1
     fi
 
     detect_network
     if [ -z "$WAN_IF" ]; then
-        log_error "Rute default upstream (internet) tidak ditemukan."
+        log_error "Upstream default route (internet) was not found."
         return 1
     fi
     if [ -z "$LAN_SUBNET" ]; then
-        log_warning "Subnet LAN tidak terdeteksi; sebagian trafik lokal mungkin ikut melewati tunnel."
+        log_warning "LAN subnet not detected; some local traffic may route through the tunnel."
     fi
 
     _fo=$(uci -q get firewall.@defaults[0].flow_offloading 2>/dev/null)
     _foh=$(uci -q get firewall.@defaults[0].flow_offloading_hw 2>/dev/null)
     if [ "$_fo" = "1" ] || [ "$_foh" = "1" ]; then
-        log_warning "Firewall flow offloading aktif dan dapat melewati penandaan paket nftables. Sebaiknya nonaktifkan flow offloading."
+        log_warning "Firewall flow offloading is enabled and may bypass nftables marking. Consider disabling flow offloading."
     fi
 
     if ! ip tuntap add mode tun dev "$TUN_DEV"; then
-        log_error "Gagal membuat interface TUN $TUN_DEV."
+        log_error "Failed to create TUN interface $TUN_DEV."
         return 1
     fi
     : > "$TUN_CREATED"
 
     if ! ip addr add "$TUN_IP" dev "$TUN_DEV" || ! ip link set "$TUN_DEV" up; then
-        routing_fail "Gagal mengonfigurasi atau mengaktifkan interface $TUN_DEV."
+        routing_fail "Failed to configure or bring up interface $TUN_DEV."
         return 1
     fi
     relax_rp_filter
@@ -569,13 +593,13 @@ start_routing() {
     printf '%s\n' "$_pid" > "$TUN2SOCKS_PID"
     sleep 1
     if ! kill -0 "$_pid" 2>/dev/null; then
-        routing_fail "BadVPN tun2socks gagal dijalankan."
+        routing_fail "BadVPN tun2socks failed to start."
         return 1
     fi
 
     if [ -n "$LAN_SUBNET" ]; then
         if ! ip route replace "$LAN_SUBNET" dev "$LAN_IF" table "$ROUTE_TABLE"; then
-            routing_fail "Gagal menambahkan rute LAN $LAN_SUBNET."
+            routing_fail "Failed to add LAN route $LAN_SUBNET."
             return 1
         fi
     fi
@@ -584,19 +608,19 @@ start_routing() {
     for _resolver_ip in $DNS_RESOLVER_IPS; do
         if [ -n "$WAN_GW" ]; then
             if ! ip route replace "$_resolver_ip/32" via "$WAN_GW" dev "$WAN_IF" table "$ROUTE_TABLE"; then
-                routing_fail "Gagal melewati bypass endpoint DNS $_resolver_ip melalui gateway $WAN_GW."
+                routing_fail "Failed to add DNS endpoint bypass route for $_resolver_ip via gateway $WAN_GW."
                 return 1
             fi
         else
             if ! ip route replace "$_resolver_ip/32" dev "$WAN_IF" table "$ROUTE_TABLE"; then
-                routing_fail "Gagal melewati bypass endpoint DNS $_resolver_ip melalui interface $WAN_IF."
+                routing_fail "Failed to add DNS endpoint bypass route for $_resolver_ip via interface $WAN_IF."
                 return 1
             fi
         fi
     done
 
     if ! ip route replace default dev "$TUN_DEV" table "$ROUTE_TABLE"; then
-        routing_fail "Gagal menambahkan rute default pada tabel $ROUTE_TABLE."
+        routing_fail "Failed to add default route to table $ROUTE_TABLE."
         return 1
     fi
 
@@ -606,21 +630,21 @@ start_routing() {
 
     for _resolver_ip in $DNS_RESOLVER_IPS; do
         if ! ip rule add pref "$BYPASS_PREF" to "$_resolver_ip/32" table main; then
-            log_warning "Aturan bypass resolver untuk $_resolver_ip tidak tersedia; nftables dan rute /32 tetap digunakan."
+            log_warning "Policy bypass rule for $_resolver_ip unavailable; falling back to nftables and /32 route."
         fi
     done
     if ! ip rule add pref "$ROUTE_PREF" fwmark "$ROUTE_MARK" table "$ROUTE_TABLE"; then
-        routing_fail "Gagal menambahkan aturan policy fwmark."
+        routing_fail "Failed to add fwmark policy rule."
         return 1
     fi
 
     if ! apply_nft; then
-        routing_fail "Gagal membuat tabel nftables $NFT_TABLE."
+        routing_fail "Failed to apply nftables table $NFT_TABLE."
         return 1
     fi
 
     if ! setup_fw4; then
-        routing_fail "Gagal mengizinkan forwarding antara LAN dan $TUN_DEV pada fw4."
+        routing_fail "Failed to allow forwarding between LAN and $TUN_DEV in fw4."
         return 1
     fi
 
@@ -630,12 +654,12 @@ start_routing() {
 
 routing_watchdog() {
     if ! nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
-        route_log "Tabel nftables $NFT_TABLE hilang."
+        route_log "nftables table $NFT_TABLE disappeared."
         return 1
     fi
     if ! nft -a list chain inet fw4 forward 2>/dev/null | grep -q "jump $FW_CHAIN" ||
        ! nft -a list chain inet fw4 srcnat 2>/dev/null | grep -q "oifname \"$TUN_DEV\" masquerade"; then
-        route_log "Aturan forwarding atau masquerade fw4 hilang; memulihkan kembali."
+        route_log "fw4 forwarding or masquerade rules disappeared; restoring..."
         setup_fw4 || return 1
     fi
 
@@ -654,12 +678,12 @@ routing_watchdog() {
 
 start_dnstt_client() {
     if [ ! -x "$DNSTT_BIN" ]; then
-        log_error "Binary DNSTT client $DNSTT_BIN tidak ditemukan atau tidak executable."
+        log_error "SlowDNS client binary $DNSTT_BIN was not found or is not executable."
         return 1
     fi
     if [ -f "$DNSTT_SERVER_PUBLIC_KEY" ]; then
         [ -r "$DNSTT_SERVER_PUBLIC_KEY" ] || {
-            log_error "File Public Key tidak dapat dibaca."
+            log_error "Public Key file is not readable."
             return 1
         }
         _key_option="-pubkey-file"
@@ -671,16 +695,16 @@ start_dnstt_client() {
 
     case "$DNS_TRANSPORT" in
         UDP)
-            "$DNSTT_BIN" -httpcustom -qtype "$DNS_QTYPE" -kcp-window 512 -udp "$DNS_RESOLVER:53" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
+            "$DNSTT_BIN" -noise-timeout "$DNSTT_NOISE_TIMEOUT" -httpcustom -qtype "$DNS_QTYPE" -kcp-window 512 -udp "$DNS_UDP_IP:$DNS_UDP_PORT" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
             ;;
         DOH)
-            "$DNSTT_BIN" -doh "$DNS_RESOLVER" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
+            "$DNSTT_BIN" -noise-timeout "$DNSTT_NOISE_TIMEOUT" -doh "$DNS_RESOLVER" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
             ;;
         DOT)
-            "$DNSTT_BIN" -dot "$DNS_RESOLVER" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
+            "$DNSTT_BIN" -noise-timeout "$DNSTT_NOISE_TIMEOUT" -dot "$DNS_RESOLVER" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
             ;;
         *)
-            log_error "Transport DNS tidak didukung: $DNS_TRANSPORT"
+            log_error "Unsupported DNS transport: $DNS_TRANSPORT"
             return 1
             ;;
     esac
@@ -690,8 +714,7 @@ start_dnstt_client() {
     if ! kill -0 "$DNSTT_PID" 2>/dev/null; then
         wait "$DNSTT_PID" 2>/dev/null
         _dnstt_rc=$?
-        log_error "DNSTT client berhenti saat startup (exit code $_dnstt_rc)."
-        diagnose_dnstt_failure "early_exit"
+        log_error "SlowDNS client exited during startup (exit code $_dnstt_rc)."
         DNSTT_PID=""
         return 1
     fi
@@ -699,90 +722,11 @@ start_dnstt_client() {
 }
 
 dnstt_ready() {
-    port_listening "$DNSTT_LOCAL_PORT"
-}
-
-diagnose_dnstt_failure() {
-    _phase="${1:-timeout}"
-    [ -s "$DNSTT_LOG" ] || {
-        if [ "$DNS_TRANSPORT" = "UDP" ]; then
-            log_error "Tidak ada respons (RX) sama sekali dari resolver $DNS_RESOLVER:53. Kemungkinan UDP:53 diblokir atau DNS resolver sedang mati. Silakan ganti DNS resolver."
-        else
-            log_error "Tidak ada respons (RX) dari endpoint $DNS_TRANSPORT ($DNS_RESOLVER). Periksa koneksi internet atau ganti resolver."
-        fi
-        return 0
-    }
-
-    if grep -Eiq 'address already in use' "$DNSTT_LOG" 2>/dev/null; then
-        log_error "Port lokal $DNSTT_LOCAL_ADDR sudah digunakan oleh proses lain. Hentikan proses tersebut lalu coba lagi."
-        return 0
+    port_listening "$DNSTT_LOCAL_PORT" || return 1
+    if grep -q 'Noise NK handshake started' "$DNSTT_LOG" 2>/dev/null; then
+        grep -q 'Noise NK handshake completed' "$DNSTT_LOG" 2>/dev/null || return 1
+        sleep 1
     fi
-
-    if grep -Eiq 'pubkey|public key|hex|decode' "$DNSTT_LOG" 2>/dev/null && ! grep -qE '(^|[[:space:]])RX([[:space:]:=]|$)' "$DNSTT_LOG" 2>/dev/null; then
-        log_error "Format Public Key tidak valid atau gagal dimuat. Periksa kembali Public Key server SlowDNS Anda."
-        return 0
-    fi
-
-    if grep -Eiq 'permission denied|operation not permitted' "$DNSTT_LOG" 2>/dev/null; then
-        log_error "Akses jaringan atau bind port ditolak sistem (permission denied)."
-        return 0
-    fi
-
-    # 1. Ada RX payload > 0B namun port lokal 127.0.0.1:2222 gagal terbuka
-    if awk '/RX/ && /payload=[1-9][0-9]*B?([^0-9]|$)/ { found=1; exit } END { exit !found }' "$DNSTT_LOG" 2>/dev/null; then
-        log_error "Data payload dari server sudah diterima (RX payload>0B), namun port lokal $DNSTT_LOCAL_ADDR tidak kunjung terbuka. Kemungkinan Public Key tidak cocok atau terjadi loss/timeout pada Noise handshake."
-        return 0
-    fi
-
-    # 2. RX rcode=0, answers>=1, namun payload=0B -> QTYPE tidak cocok
-    if awk '/RX/ && /rcode=0([^0-9]|$)/ && /answers=[1-9][0-9]*([^0-9]|$)/ && /payload=0B?([^0-9]|$)/ { found=1; exit } END { exit !found }' "$DNSTT_LOG" 2>/dev/null; then
-        log_error "Server merespons query DNS (rcode=0, answers>=1) namun payload kosong (0B). QTYPE ($DNS_QTYPE) kemungkinan tidak cocok dengan balasan server. Silakan ganti QTYPE atau gunakan mode AUTO."
-        return 0
-    fi
-
-    # 3. RX dengan rcode=2 / 3 / 5
-    _bad_rcode=$(awk '/RX/ && match($0, /rcode=(2|3|5)([^0-9]|$)/) {
-        s = substr($0, RSTART + 6, RLENGTH - 6);
-        gsub(/[^0-9]/, "", s);
-        if (s != "") { print s; exit }
-    }' "$DNSTT_LOG" 2>/dev/null)
-
-    if [ -n "$_bad_rcode" ]; then
-        case "$_bad_rcode" in
-            3)
-                log_error "Resolver mengembalikan RX rcode=3 (NXDOMAIN). Domain Name Server ($DNSTT_DOMAIN) tidak ditemukan atau pengaturan NS server SlowDNS bermasalah."
-                ;;
-            5)
-                log_error "Resolver menolak permintaan DNS (RX rcode=5 / REFUSED). Silakan ganti DNS resolver lain."
-                ;;
-            2)
-                log_error "Kegagalan resolusi DNS (RX rcode=2 / SERVFAIL). Kemungkinan server SlowDNS tidak aktif, domain NS bermasalah, atau resolver gagal meneruskan query."
-                ;;
-        esac
-        return 0
-    fi
-
-    # 4. Tidak ada RX sama sekali
-    if ! grep -qE '(^|[[:space:]])RX([[:space:]:=]|$)' "$DNSTT_LOG" 2>/dev/null; then
-        if [ "$DNS_TRANSPORT" = "UDP" ]; then
-            log_error "Tidak ada RX sama sekali dari $DNS_RESOLVER:53. Kemungkinan port UDP:53 diblokir oleh ISP atau DNS resolver sedang mati. Silakan ganti DNS resolver."
-        else
-            log_error "Tidak ada RX sama sekali dari endpoint $DNS_TRANSPORT ($DNS_RESOLVER). Periksa koneksi internet, URL/port resolver, atau sertifikat TLS."
-        fi
-        return 0
-    fi
-
-    # 5. Ada RX namun tidak ada jawaban valid (misalnya rcode=0 answers=0 atau rcode lain)
-    _other_rcode=$(awk '/RX/ && match($0, /rcode=[1-9][0-9]*/) {
-        s = substr($0, RSTART + 6, RLENGTH - 6);
-        if (s != "") { print s; exit }
-    }' "$DNSTT_LOG" 2>/dev/null)
-    if [ -n "$_other_rcode" ]; then
-        log_error "Server/resolver mengembalikan error DNS (RX rcode=$_other_rcode). Periksa status server SlowDNS, domain NS, atau ganti resolver."
-    else
-        log_error "Respons DNS diterima namun belum ada jawaban tunnel yang valid (answers=0). Periksa domain Name Server ($DNSTT_DOMAIN), QTYPE, atau coba ganti DNS resolver."
-    fi
-
     return 0
 }
 
@@ -791,8 +735,6 @@ wait_ssh_banner_output() {
     _stable=0
     _ticks=0
 
-    # SSH writes banner data asynchronously after authentication. Wait until
-    # the output file has stopped growing before parsing it.
     while [ "$_ticks" -lt 8 ] && [ "$STOPPING" = "0" ]; do
         _current_size=$(wc -c < "$SSH_OUTPUT_LOG" 2>/dev/null | tr -d '[:space:]')
         case "$_current_size" in
@@ -826,7 +768,6 @@ wait_ssh_banner_output() {
 
         [ "$_stable" -ge 3 ] && break
 
-        # If there is no banner output at all, do not delay startup indefinitely.
         if [ "$_current_size" -eq 0 ] && [ "$_ticks" -ge 2 ]; then
             break
         fi
@@ -924,24 +865,38 @@ ssh_connection_timed_out() {
 
 log_ssh_failure_details() {
     if grep -Eiq 'Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED|Offending .* key' "$SSH_LOG" "$SSH_OUTPUT_LOG" 2>/dev/null; then
-        log_error "Verifikasi host key SSH gagal."
+        log_error "SSH host key verification failed."
     elif grep -Eiq 'Permission denied|Authentication failed' "$SSH_LOG" "$SSH_OUTPUT_LOG" 2>/dev/null; then
-        log_error "Login SSH ditolak oleh server. Silakan periksa kembali Username, Password, atau kebijakan login password pada server."
+        log_error "SSH authentication failed. Please check your Username and Password."
     elif grep -Eiq 'Too many authentication failures' "$SSH_LOG" "$SSH_OUTPUT_LOG" 2>/dev/null; then
-        log_error "Terlalu banyak percobaan autentikasi SSH yang gagal."
+        log_error "Too many failed SSH authentication attempts."
     elif grep -Eiq 'Connection timed out|Operation timed out|Timeout, server .* not responding' "$SSH_LOG" "$SSH_OUTPUT_LOG" 2>/dev/null; then
-        log_error "Koneksi ke server SSH mengalami timeout melalui tunnel DNSTT."
+        log_error "SSH connection timed out over SlowDNS tunnel."
     elif grep -Eiq 'Connection refused' "$SSH_LOG" "$SSH_OUTPUT_LOG" 2>/dev/null; then
-        log_error "Koneksi ditolak oleh layanan SSH tujuan. Pastikan port SSH pada server SlowDNS aktif."
+        log_error "Connection refused by target SSH service."
     elif grep -Eiq 'kex_exchange_identification|banner exchange|Connection reset by peer|closed by remote host' "$SSH_LOG" "$SSH_OUTPUT_LOG" 2>/dev/null; then
-        log_error "Koneksi terputus saat negosiasi SSH (kemungkinan loss/latensi tinggi pada jalur DNSTT atau server menutup koneksi)."
+        log_error "Connection dropped during SSH handshake."
     elif grep -Eiq 'No route to host|Network is unreachable' "$SSH_LOG" "$SSH_OUTPUT_LOG" 2>/dev/null; then
-        log_error "Server SSH tujuan tidak dapat dijangkau melalui DNSTT."
+        log_error "Target SSH server is unreachable via SlowDNS."
     elif grep -Eiq 'Address already in use|forwarding failed' "$SSH_LOG" "$SSH_OUTPUT_LOG" 2>/dev/null; then
-        log_error "Gagal membuka port SOCKS5 lokal (port $SOCKS_PORT kemungkinan sedang digunakan proses lain)."
+        log_error "Failed to open local SOCKS5 port $SOCKS_PORT."
     else
-        log_error "Handshake SSH gagal; detail diagnostik tersimpan di $SSH_LOG."
+        log_error "SSH handshake failed; diagnostic details saved to $SSH_LOG."
     fi
+    [ -s "$SSH_OUTPUT_LOG" ] && tail -n 10 "$SSH_OUTPUT_LOG" >> "$LOG" 2>/dev/null
+}
+
+ssh_auth_failed() {
+    grep -Eiq 'Permission denied|Authentication failed|Too many authentication failures' "$SSH_LOG" "$SSH_OUTPUT_LOG" 2>/dev/null
+}
+
+trigger_stop() {
+    log "Service stopped because SSH authentication failed."
+    STOPPING=1
+    stop_children
+    write_status "STOPPING"
+    /etc/init.d/passwall-ssh stop >/dev/null 2>&1 &
+    exit 0
 }
 
 stop_children() {
@@ -955,15 +910,17 @@ stop_children() {
 on_signal() {
     STOPPING=1
     write_status "STOPPING"
-    log "Menghentikan layanan dan membersihkan aturan routing..."
+    log "Stopping service and cleaning rules..."
     stop_children
 }
 
 trap on_signal TERM INT
 
-log_success "Memulai Layanan SlowDNS"
-stop_routing
 detect_network
+_prof_name=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.alias" 2>/dev/null)
+echo "<font color=\"#00FF00\">[$(date '+%Y-%m-%d %H:%M:%S')] ── Starting Service ──</font>" >> "$LOG"
+log "Using Mode : SlowDNS"
+log "Using Profile : ${_prof_name:-$UCI_SECTION}"
 if [ -n "$WAN_IF" ]; then
     if [ -n "$WAN_IP" ]; then
         log "Upstream Interface: $WAN_IF ($WAN_IP)"
@@ -971,40 +928,45 @@ if [ -n "$WAN_IF" ]; then
         log "Upstream Interface: $WAN_IF"
     fi
 fi
-NAME_SERVER=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.DNSTT_DOMAIN" 2>/dev/null)
-if [ -n "$NAME_SERVER" ]; then
-    log "NameServer : $NAME_SERVER"
-fi
 
+stop_routing
+
+DNS_RESOLVER_LOGGED=0
 END_STATUS="DISCONNECTED"
 if ! command -v sshpass >/dev/null 2>&1 || ! command -v ssh >/dev/null 2>&1; then
-    log_error "Perintah 'sshpass' atau OpenSSH 'ssh' tidak ditemukan."
+    log_error "'sshpass' or OpenSSH 'ssh' command was not found."
     END_STATUS="ERROR"
 elif ssh -V 2>&1 | grep -qi dropbear; then
-    log_error "Diperlukan OpenSSH client; Dropbear ssh client tidak mendukung opsi -D/-E."
+    log_error "OpenSSH client is required; Dropbear ssh client does not support -D/-E."
     END_STATUS="ERROR"
-elif ! uci -q get "$UCI_PACKAGE.$UCI_SECTION.enabled" >/dev/null 2>&1; then
-    log_error "Konfigurasi SlowDNS tidak ditemukan di /etc/config/$UCI_PACKAGE (section $UCI_SECTION)."
+elif [ "$(uci -q get "$UCI_PACKAGE.main.enabled" 2>/dev/null)" != "1" ] ||
+     [ -z "$UCI_SECTION" ] ||
+     ! uci -q show "$UCI_PACKAGE.$UCI_SECTION" >/dev/null 2>&1; then
+    log_error "SlowDNS profile configuration was not found in /etc/config/$UCI_PACKAGE (section ${UCI_SECTION:-none})."
     END_STATUS="ERROR"
 else
     while [ "$STOPPING" = "0" ]; do
         write_status "STARTING"
         if ! read_config; then
-            log_error "Konfigurasi SlowDNS tidak valid: ${CONFIG_ERROR:-periksa UCI $UCI_PACKAGE.$UCI_SECTION}."
+            log_error "Invalid SlowDNS configuration: ${CONFIG_ERROR:-check UCI $UCI_PACKAGE.$UCI_SECTION}."
             write_status "ERROR"
             END_STATUS="ERROR"
             break
         else
+            if [ "$DNS_RESOLVER_LOGGED" != "1" ]; then
+                log "NameServer: $DNSTT_DOMAIN"
+                log "DNS Resolver: $DNS_TRANSPORT ($DNS_RESOLVER)"
+                DNS_RESOLVER_LOGGED=1
+            fi
+            log "Connecting to server"
             READY=0
             DNSTT_EARLY_EXIT=0
             if start_dnstt_client; then
                 count=0
-                while [ "$count" -lt 30 ] && [ "$STOPPING" = "0" ]; do
+                while [ "$count" -lt "$DNSTT_START_TIMEOUT" ] && [ "$STOPPING" = "0" ]; do
                     if ! kill -0 "$DNSTT_PID" 2>/dev/null; then
                         wait "$DNSTT_PID" 2>/dev/null
-                        _dnstt_rc=$?
-                        log_error "DNSTT client berhenti sebelum membuka listener lokal (exit code $_dnstt_rc)."
-                        diagnose_dnstt_failure "early_exit"
+                        log_error "SlowDNS Timeout."
                         DNSTT_PID=""
                         DNSTT_EARLY_EXIT=1
                         break
@@ -1021,15 +983,18 @@ else
             fi
 
             if [ "$READY" = "1" ] && [ "$STOPPING" = "0" ]; then
-                printf '[%s] DNSTT listener siap di %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$DNSTT_LOCAL_ADDR" >> "$LOG"
+                if port_listening "$SOCKS_PORT"; then
+                    log_warning "Local SOCKS5 port $SOCKS_ADDR is already in use before starting SSH."
+                fi
+                log "SlowDNS listener ready on $DNSTT_LOCAL_ADDR"
                 : > "$SSH_LOG"
                 : > "$SSH_OUTPUT_LOG"
                 export SSHPASS="$SSH_PASSWORD"
 
-                sshpass -e ssh -l "$SSH_USERNAME" 127.0.0.1 \
+                sshpass -e ssh -l "$SSH_USERNAME" \
                     -p "$DNSTT_LOCAL_PORT" \
                     -v -E "$SSH_LOG" -N -D "$SOCKS_ADDR" \
-                    -o ConnectTimeout=10 \
+                    -o ConnectTimeout=15 \
                     -o ExitOnForwardFailure=yes \
                     -o ServerAliveInterval=15 \
                     -o ServerAliveCountMax=3 \
@@ -1042,11 +1007,12 @@ else
                     -o MACs=hmac-sha2-256,hmac-sha2-512,hmac-sha2-256-etm@openssh.com,hmac-sha1 \
                     -o UserKnownHostsFile=/dev/null \
                     -o StrictHostKeyChecking=no \
+                    127.0.0.1 \
                     </dev/null >> "$SSH_OUTPUT_LOG" 2>&1 &
 
                 SSH_PID=$!
                 unset SSHPASS SSH_PASSWORD
-                log "Memulai handshake SSH dan autentikasi akun..."
+                log "Starting SSH handshake and authentication..."
 
                 count=0
                 AUTH_OK=0
@@ -1094,7 +1060,7 @@ else
                     done
 
                     if [ "$SOCKS_OK" != "1" ] && [ "$STOPPING" = "0" ]; then
-                        log_error "Login SSH berhasil, tetapi port SOCKS5 tidak terbuka di $SOCKS_ADDR."
+                        log_error "SSH authenticated, but SOCKS5 port did not open on $SOCKS_ADDR."
                     fi
                 fi
 
@@ -1103,7 +1069,7 @@ else
                    kill -0 "$SSH_PID" 2>/dev/null &&
                    kill -0 "$DNSTT_PID" 2>/dev/null &&
                    [ "$STOPPING" = "0" ]; then
-                    log_success "Autentikasi SSH berhasil. Menyiapkan rute VPN..."
+                    log "SSH authentication succeeded. Preparing VPN routes..."
                     if start_routing; then
                         log_success "Service Started"
                         write_status "CONNECTED"
@@ -1121,22 +1087,21 @@ else
                             sleep 1
                         done
                         if [ "$STOPPING" = "0" ]; then
-                            pid_alive "$TUN2SOCKS_PID" || route_log "Proses BadVPN tun2socks berhenti."
-                            log "Koneksi SSH, DNSTT, atau rute VPN terputus. Mencoba menghubungkan ulang..."
+                            pid_alive "$TUN2SOCKS_PID" || route_log "BadVPN tun2socks process stopped."
+                            log "SSH, SlowDNS, or VPN route disconnected. Reconnecting..."
                         fi
                     else
-                        log_warning "Pengaturan rute VPN gagal. Koneksi akan dicoba ulang."
+                        log_warning "VPN routing setup failed. Retrying connection..."
                     fi
                 else
                     if [ "$STOPPING" = "0" ]; then
                         if [ "$AUTH_OK" != "1" ]; then
                             if [ "$SSH_WAIT_TIMEOUT" = "1" ] || ssh_connection_timed_out; then
                                 SSH_TIMEOUT_COUNT=$((SSH_TIMEOUT_COUNT + 1))
-                                log_error "Koneksi/login SSH timeout ($SSH_TIMEOUT_COUNT/$SSH_TIMEOUT_LIMIT)."
-                                diagnose_dnstt_failure "ssh_timeout"
+                                log_error "SSH connection/login timed out ($SSH_TIMEOUT_COUNT/$SSH_TIMEOUT_LIMIT)."
 
                                 if [ "$SSH_TIMEOUT_COUNT" -ge "$SSH_TIMEOUT_LIMIT" ]; then
-                                    log_warning "Login SSH gagal timeout sebanyak $SSH_TIMEOUT_LIMIT kali. Coba lakukan Mode Pesawat untuk mendapatkan IP baru atau periksa akun SSH Anda. Layanan SlowDNS dihentikan."
+                                    log_warning "SSH login timed out $SSH_TIMEOUT_LIMIT consecutive times. Please check your network or SSH credentials. SlowDNS service stopped."
                                     AUTO_STOP=1
                                     STOPPING=1
                                     END_STATUS="STOPPED"
@@ -1145,18 +1110,21 @@ else
                             else
                                 SSH_TIMEOUT_COUNT=0
                                 log_ssh_failure_details
+                                if ssh_auth_failed; then
+                                    log_error "FAILED: Check Username/Password"
+                                    trigger_stop
+                                fi
                             fi
                         elif [ "$SOCKS_OK" != "1" ]; then
                             :
                         else
-                            log_error "Proses SSH atau DNSTT berhenti sebelum rute VPN dapat dijalankan."
+                            log_error "SSH or SlowDNS process exited before VPN routing could start."
                         fi
                     fi
                 fi
             else
                 if [ "$STOPPING" = "0" ] && [ "$DNSTT_EARLY_EXIT" != "1" ]; then
-                    log_error "DNSTT tidak membuka listener lokal ($DNSTT_LOCAL_ADDR) dalam 30 detik."
-                    diagnose_dnstt_failure "timeout"
+                    log_error "SlowDNS Timeout."
                 fi
             fi
 
@@ -1165,7 +1133,7 @@ else
             fi
             stop_children
             if [ "$STOPPING" = "0" ]; then
-                log "Mencoba menghubungkan ulang SlowDNS dalam 5 detik..."
+                log "Reconnecting SlowDNS in 5 seconds..."
                 sleep 5
             fi
         fi
@@ -1181,7 +1149,7 @@ fi
 stop_children
 write_status "$END_STATUS"
 if [ "$END_STATUS" = "ERROR" ]; then
-    log_error "Layanan berhenti karena konfigurasi atau proses startup SlowDNS gagal."
+    log_error "Service stopped due to invalid SlowDNS configuration or startup failure."
 else
-    log_success "Service Stopped."
+    printf '<font color="#FF0000">[%s] Service Stopped</font>\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG"
 fi

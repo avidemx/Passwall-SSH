@@ -1,8 +1,8 @@
 #!/bin/sh
-# Validate SlowDNS settings directly from the dedicated UCI package.
+# Validate SlowDNS settings from the selected unified profile in passwall-ssh.
 
-UCI_PACKAGE="passwall-ssh-slowdns"
-UCI_SECTION="SlowDNS"
+UCI_PACKAGE="passwall-ssh"
+UCI_SECTION=""
 LOG="/tmp/etc/passwall-ssh.log"
 
 log_error() {
@@ -31,34 +31,58 @@ valid_port() {
 
 main() {
     command -v uci >/dev/null 2>&1 || {
-        log_error "Perintah uci tidak ditemukan."
+        log_error "The uci command was not found."
         return 1
     }
 
-    SLOWDNS_ENABLED=$(uci_value enabled)
-    DNS_TRANSPORT=$(uci_value DNS_TRANSPORT)
-    DNS_RESOLVER=$(uci_value DNS_RESOLVER)
-    DNS_UDP_IP=$(uci_value DNS_UDP_IP)
-    DNS_QTYPE=$(uci_value Type_DNS)
-    DNSTT_DOMAIN=$(uci_value DNSTT_DOMAIN)
-    DNSTT_SERVER_PUBLIC_KEY=$(uci_value DNSTT_SERVER_PUBLIC_KEY)
-    SSH_USERNAME=$(uci_value SSH_USERNAME)
-    SSH_PASSWORD=$(uci_value SSH_PASSWORD)
-
+    SLOWDNS_ENABLED=$(uci -q get "$UCI_PACKAGE.main.enabled" 2>/dev/null)
     [ "$SLOWDNS_ENABLED" = "1" ] || {
-        log_error "SlowDNS Main Switch dalam kondisi mati (OFF)."
+        log_error "Passwall-SSH is disabled in the main settings."
         return 1
     }
+
+    UCI_SECTION=$(uci -q get "$UCI_PACKAGE.main.selected_profile" 2>/dev/null)
+    if [ -z "$UCI_SECTION" ] || ! uci -q show "$UCI_PACKAGE.$UCI_SECTION" >/dev/null 2>&1; then
+        log_error "No valid SlowDNS profile is selected."
+        return 1
+    fi
+
+    PROFILE_TYPE=$(uci_value type)
+    [ "$PROFILE_TYPE" = "slowdns" ] || {
+        log_error "Selected profile '$UCI_SECTION' is not a SlowDNS profile."
+        return 1
+    }
+
+    DNS_TRANSPORT=$(uci_value dns_transport)
+    DNS_RESOLVER=$(uci_value dns_resolver)
+    DNS_QTYPE=$(uci_value type_dns)
+    DNSTT_DOMAIN=$(uci_value dnstt_domain)
+    DNSTT_SERVER_PUBLIC_KEY=$(uci_value dnstt_server_public_key)
+    SSH_USERNAME=$(uci_value username)
+    SSH_PASSWORD=$(uci_value password)
 
     [ -n "$DNS_TRANSPORT" ] || DNS_TRANSPORT="UDP"
-    DNS_TRANSPORT=$(printf '%s' "$DNS_TRANSPORT" | tr '[:lower:]' '[:upper:]')
-    [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="$DNS_UDP_IP"
+    DNS_TRANSPORT=$(printf '%s' "$DNS_TRANSPORT" | tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="1.1.1.1"
 
     case "$DNS_TRANSPORT" in
         UDP)
-            ipv4_ok "$DNS_RESOLVER" || {
-                log_error "Resolver DNS UDP harus berupa alamat IPv4 yang valid."
+            case "$DNS_RESOLVER" in
+                *:*)
+                    DNS_HOST=${DNS_RESOLVER%:*}
+                    DNS_PORT=${DNS_RESOLVER##*:}
+                    ;;
+                *)
+                    DNS_HOST="$DNS_RESOLVER"
+                    DNS_PORT="53"
+                    ;;
+            esac
+            host_ok "$DNS_HOST" || {
+                log_error "The UDP DNS resolver must be a valid IPv4 address or hostname (optionally followed by :port)."
+                return 1
+            }
+            valid_port "$DNS_PORT" || {
+                log_error "The UDP DNS port must be between 1 and 65535."
                 return 1
             }
             [ -n "$DNS_QTYPE" ] || DNS_QTYPE="AUTO"
@@ -71,7 +95,7 @@ main() {
                 NULL|null) DNS_QTYPE="null" ;;
                 SRV|srv) DNS_QTYPE="srv" ;;
                 *)
-                    log_error "QTYPE tidak didukung: $DNS_QTYPE. Pilih AUTO, NS, TXT, MX, CNAME, NULL, atau SRV."
+                    log_error "Unsupported QTYPE: $DNS_QTYPE. Choose AUTO, NS, TXT, MX, CNAME, NULL, or SRV."
                     return 1
                     ;;
             esac
@@ -80,7 +104,7 @@ main() {
             case "$DNS_RESOLVER" in
                 https://*) ;;
                 *)
-                    log_error "Resolver DoH harus berupa URL HTTPS lengkap, misalnya https://cloudflare-dns.com/dns-query."
+                    log_error "The DoH resolver must be a complete HTTPS URL, for example https://cloudflare-dns.com/dns-query."
                     return 1
                     ;;
             esac
@@ -90,14 +114,14 @@ main() {
             DNS_AUTHORITY=${DNS_AUTHORITY%%#*}
             DNS_HOST=${DNS_AUTHORITY%%:*}
             host_ok "$DNS_HOST" || {
-                log_error "URL DoH mengandung nama host yang kosong atau tidak valid."
+                log_error "The DoH URL contains an empty or invalid hostname."
                 return 1
             }
             case "$DNS_AUTHORITY" in
                 *:*)
                     DNS_PORT=${DNS_AUTHORITY##*:}
                     valid_port "$DNS_PORT" || {
-                        log_error "Port pada URL DoH harus antara 1 sampai 65535."
+                        log_error "The port in the DoH URL must be between 1 and 65535."
                         return 1
                     }
                     ;;
@@ -116,65 +140,65 @@ main() {
                     ;;
             esac
             host_ok "$DNS_HOST" || {
-                log_error "Resolver DoT harus berupa hostname atau alamat IPv4 (opsional diikuti :853)."
+                log_error "The DoT resolver must be a hostname or IPv4 address (optionally followed by :853)."
                 return 1
             }
             valid_port "$DNS_PORT" || {
-                log_error "Port DoT harus antara 1 sampai 65535."
+                log_error "The DoT port must be between 1 and 65535."
                 return 1
             }
             ;;
         *)
-            log_error "Transport DNS '$DNS_TRANSPORT' tidak didukung. Pilih UDP, DoH, atau DoT."
+            log_error "DNS transport '$DNS_TRANSPORT' is not supported. Choose UDP, DoH, or DoT."
             return 1
             ;;
     esac
 
-    [ -n "$DNSTT_DOMAIN" ] || {
-        log_error "Name Server (domain DNSTT) belum diisi."
+[ -n "$DNSTT_DOMAIN" ] || {
+        log_error "Name Server (SlowDNS domain) is required."
         return 1
     }
     printf '%s\n' "$DNSTT_DOMAIN" | grep -qE '^[A-Za-z0-9.-]+$' || {
-        log_error "Name Server (domain DNSTT) mengandung karakter yang tidak valid."
+        log_error "The Name Server (SlowDNS domain) contains invalid characters."
         return 1
     }
 
     [ -n "$DNSTT_SERVER_PUBLIC_KEY" ] || {
-        log_error "Public Key belum diisi."
+        log_error "The public key is required."
         return 1
     }
 
     case "$DNSTT_SERVER_PUBLIC_KEY" in
         /*)
             [ -r "$DNSTT_SERVER_PUBLIC_KEY" ] || {
-                log_error "File Public Key tidak ditemukan atau tidak dapat dibaca."
+                log_error "The public key file was not found or is not readable."
                 return 1
             }
             ;;
         *)
             printf '%s' "$DNSTT_SERVER_PUBLIC_KEY" | grep -qE '^[[:xdigit:]]{64}$' || {
-                log_error "Public Key harus berupa path file absolut atau 64 karakter heksadesimal."
+                log_error "The public key must be an absolute file path or a 64-character hexadecimal string."
                 return 1
             }
             ;;
     esac
 
     [ -n "$SSH_USERNAME" ] || {
-        log_error "Username SSH belum diisi."
+        log_error "SSH username is required."
         return 1
     }
     printf '%s\n' "$SSH_USERNAME" | grep -qE '^[A-Za-z0-9._-]+$' || {
-        log_error "Username SSH mengandung karakter yang tidak valid."
+        log_error "SSH username contains invalid characters."
         return 1
     }
 
     [ -n "$SSH_PASSWORD" ] || {
-        log_error "Password SSH belum diisi."
+        log_error "SSH password is required."
         return 1
     }
 
     mkdir -p /tmp/etc || {
-        log_error "Gagal membuat direktori log."
+        log_error "Failed to create the log directory."
         return 1
     }
 

@@ -1,35 +1,101 @@
-name: Build Passwall-SSH Multi-Arch
+name: Build Passwall-SSH Packages From Local CORE
 
 on:
   workflow_dispatch:
-  
+
 permissions:
   contents: write
+
+concurrency:
+  group: passwall-ssh-packages-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   setup:
     runs-on: ubuntu-24.04
     outputs:
-      version: ${{ steps.read_version.outputs.version }}
+      app_version: ${{ steps.versions.outputs.app_version }}
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
-    - name: Read version from file
-      id: read_version
-      run: |
-        VER_FILE="VERSION"
-        VERSION=$(tr -d ' \r\n' < "$VER_FILE")
-        echo "version=$VERSION" >> $GITHUB_OUTPUT
-        echo "Target Release Version: $VERSION"
+      - name: Checkout selected packaging branch
+        uses: actions/checkout@v4
+
+      - name: Require Passwall-SSH-CORE branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_NAME" != "Passwall-SSH-CORE" ]]; then
+            echo "::error::Pilih branch Passwall-SSH-CORE pada menu Branch sebelum menjalankan build."
+            exit 1
+          fi
+
+      - name: Read application version from root VERSION
+        id: versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s VERSION
+          APP_VERSION="$(tr -d '[:space:]' < VERSION)"
+          [[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "app_version=$APP_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Application version: $APP_VERSION"
+
+  verify-core:
+    needs: setup
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout selected packaging branch
+        uses: actions/checkout@v4
+
+      - name: Verify prebuilt CORE directory at repository root
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d CORE/openwrt
+          # Restore executable permissions lost when CORE binaries were committed.
+          find CORE/openwrt -type f \( \
+          -name passwall-ssh-core -o \
+          -name dnstt-client -o \
+          -name badvpn-tun2socks -o \
+          -name udp-custom \
+          \) -exec chmod 0755 {} +
+          
+          BUILD_COUNT="$(find CORE/openwrt -mindepth 2 -maxdepth 2 -type d | wc -l)"
+          test "$BUILD_COUNT" -eq 18
+
+          for owrt in 24.10.8 25.12.5; do
+            for arch in \
+              aarch64_cortex-a53 aarch64_generic \
+              arm_cortex-a7 arm_cortex-a7_neon-vfpv4 arm_cortex-a9 \
+              i386_pentium4 mips_24kc mipsel_24kc x86_64; do
+              RUNTIME_DIR="CORE/openwrt/$owrt/$arch"
+              test -d "$RUNTIME_DIR"
+              for binary in passwall-ssh-core dnstt-client badvpn-tun2socks udp-custom; do
+                test -s "$RUNTIME_DIR/usr/bin/$binary"
+                test -x "$RUNTIME_DIR/usr/bin/$binary"
+              done
+              for library in \
+                libngtcp2.so.16 libngtcp2.so.16.2.3 \
+                libngtcp2_crypto_gnutls.so.8 libngtcp2_crypto_gnutls.so.8.1.1; do
+                test -s "$RUNTIME_DIR/usr/lib/$library"
+              done
+              test -s "$RUNTIME_DIR/usr/lib/passwall-ssh/libssh2.so.1"
+              test -s "$RUNTIME_DIR/usr/lib/passwall-ssh/libssh2.so.1.0.1"
+            done
+          done
+
+          if [[ -s CORE/openwrt/SHA256SUMS ]]; then
+            (cd CORE/openwrt && sha256sum -c SHA256SUMS)
+          else
+            echo "::error::CORE/openwrt/SHA256SUMS tidak ditemukan."
+            exit 1
+          fi
+          echo "PASS: 18 prebuilt runtime targets in root CORE/ verified."
 
   build:
-    needs: [setup, test-dnstt-client]
-    name: Build OpenWrt ${{ matrix.owrt.major }} (${{ matrix.arch_item.arch }})
+    needs: [setup, verify-core]
+    name: OpenWrt ${{ matrix.owrt.version }} / ${{ matrix.arch_item.arch }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      APP_VERSION: ${{ needs.setup.outputs.version }}
-
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -37,283 +103,336 @@ jobs:
           - version: "24.10.8"
             major: "24"
             ext: "ipk"
-            url_prefix: "https://downloads.openwrt.org/releases/24.10.8/targets"
           - version: "25.12.5"
             major: "25"
             ext: "apk"
-            url_prefix: "https://downloads.openwrt.org/releases/25.12.5/targets"
         arch_item:
           - target: "ramips"
             subtarget: "mt7621"
             arch: "mipsel_24kc"
-            goarch: "mipsle"
-            gomips: "softfloat"
-            goarm: ""
-            go386: ""
           - target: "ath79"
             subtarget: "generic"
             arch: "mips_24kc"
-            goarch: "mips"
-            gomips: "softfloat"
-            goarm: ""
-            go386: ""
           - target: "sunxi"
             subtarget: "cortexa53"
             arch: "aarch64_cortex-a53"
-            goarch: "arm64"
-            gomips: ""
-            goarm: ""
-            go386: ""
           - target: "rockchip"
             subtarget: "armv8"
             arch: "aarch64_generic"
-            goarch: "arm64"
-            gomips: ""
-            goarm: ""
-            go386: ""
-          - target: "sunxi"
-            subtarget: "cortexa7"
-            arch: "arm_cortex-a7"
-            goarch: "arm"
-            gomips: ""
-            goarm: "7"
-            go386: ""
+          # Cortex-A7 aliases share the same actual OpenWrt package arch and
+          # runtime binaries; package this unique architecture only once.
           - target: "sunxi"
             subtarget: "cortexa7"
             arch: "arm_cortex-a7_neon-vfpv4"
-            goarch: "arm"
-            gomips: ""
-            goarm: "7"
-            go386: ""
+            output_arch: "arm_cortex-a7_neon-vfpv4"
           - target: "mvebu"
             subtarget: "cortexa9"
-            arch: "arm_cortex-a9"
-            goarch: "arm"
-            gomips: ""
-            goarm: "7"
-            go386: ""
+            arch: "arm_cortex-a9_vfpv3-d16"
+            output_arch: "arm_cortex-a9"
+            runtime_arch: "arm_cortex-a9"
           - target: "x86"
             subtarget: "64"
             arch: "x86_64"
-            goarch: "amd64"
-            gomips: ""
-            goarm: ""
-            go386: ""
           - target: "x86"
             subtarget: "generic"
             arch: "i386_pentium4"
-            goarch: "386"
-            gomips: ""
-            goarm: ""
-            go386: "sse2"
+
+    env:
+      APP_VERSION: ${{ needs.setup.outputs.app_version }}
+      OPENWRT_VERSION: ${{ matrix.owrt.version }}
+      OPENWRT_MAJOR: ${{ matrix.owrt.major }}
+      PACKAGE_FORMAT: ${{ matrix.owrt.ext }}
+      TARGET: ${{ matrix.arch_item.target }}
+      SUBTARGET: ${{ matrix.arch_item.subtarget }}
+      PACKAGE_ARCH: ${{ matrix.arch_item.arch }}
+      OUTPUT_ARCH: ${{ matrix.arch_item.output_arch || matrix.arch_item.arch }}
+      RUNTIME_ARCH: ${{ matrix.arch_item.runtime_arch || matrix.arch_item.arch }}
 
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
+      - name: Checkout packaging branch with existing CORE/
+        uses: actions/checkout@v4
 
-    - name: Install build dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y \
-          build-essential clang flex bison gawk gettext git \
-          libncurses-dev libssl-dev python3 rsync unzip wget zstd
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison gawk gettext git \
+            libncurses-dev libssl-dev python3 rsync unzip wget zstd \
+            curl ca-certificates binutils file jq
 
-    - name: Sync App Version to Repository Makefile
-      run: |
-        echo "Building Passwall-SSH with version: $APP_VERSION"
-        MAKEFILE="package/passwall-ssh/Makefile"
-        if [ -f "$MAKEFILE" ]; then
-          sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=$APP_VERSION/" "$MAKEFILE"
-          echo "Updated $MAKEFILE to $APP_VERSION"
-        fi
+      - name: Load matching prebuilt runtime from branch CORE/
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUNTIME_DIR="$GITHUB_WORKSPACE/CORE/openwrt/$OPENWRT_VERSION/$RUNTIME_ARCH"
+          test -d "$RUNTIME_DIR"
 
-    - name: Download OpenWrt SDK
-      run: |
-        SDK_BASE="${{ matrix.owrt.url_prefix }}/${{ matrix.arch_item.target }}/${{ matrix.arch_item.subtarget }}/"
-        SDK_FILE=$(wget -qO- "$SDK_BASE" | grep -o 'openwrt-sdk[^"]*Linux-x86_64.tar.zst' | head -n1)
-        wget "${SDK_BASE}${SDK_FILE}"
+          chmod 0755 \
+            "$RUNTIME_DIR/usr/bin/passwall-ssh-core" \
+            "$RUNTIME_DIR/usr/bin/dnstt-client" \
+            "$RUNTIME_DIR/usr/bin/badvpn-tun2socks" \
+            "$RUNTIME_DIR/usr/bin/udp-custom"
 
-    - name: Extract SDK
-      run: |
-        tar --zstd -xf openwrt-sdk-*.tar.zst
-        SDK_DIR=$(find . -maxdepth 1 -type d -name "openwrt-sdk-*")
-        mv "$SDK_DIR" sdk
+          for binary in passwall-ssh-core dnstt-client badvpn-tun2socks udp-custom; do
+            test -s "$RUNTIME_DIR/usr/bin/$binary"
+            test -x "$RUNTIME_DIR/usr/bin/$binary"
+          done
+          for library in \
+            libngtcp2.so.16 libngtcp2.so.16.2.3 \
+            libngtcp2_crypto_gnutls.so.8 libngtcp2_crypto_gnutls.so.8.1.1; do
+            test -s "$RUNTIME_DIR/usr/lib/$library"
+          done
 
-    - name: Restore dl cache
-      uses: actions/cache@v4
-      with:
-        path: sdk/dl
-        key: dl-${{ matrix.owrt.major }}-${{ matrix.arch_item.arch }}
+          test -s "$RUNTIME_DIR/usr/lib/passwall-ssh/libssh2.so.1"
+          test -s "$RUNTIME_DIR/usr/lib/passwall-ssh/libssh2.so.1.0.1"
 
-    - name: Copy packages to SDK
-      run: |
-        cp -a package/badvpn sdk/package/
-        cp -a package/passwall-ssh sdk/package/
-    
-    - name: Set up Go for DNSTT client
-      uses: actions/setup-go@v5
-      with:
-        go-version: "1.24.4"
-        cache: true
-        cache-dependency-path: go-dnstt/go.sum
+          mkdir -p package/passwall-ssh/files/usr/bin package/passwall-ssh/files/usr/lib/passwall-ssh
+          cp -a "$RUNTIME_DIR/usr/." package/passwall-ssh/files/usr/
+          printf '%s\n' "$APP_VERSION" > package/passwall-ssh/files/usr/share/passwall-ssh/version
 
-    - name: Configure SDK & Set Version
-      working-directory: sdk
-      run: |
-        # Update versi langsung di dalam SDK
-        sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=$APP_VERSION/" package/passwall-ssh/Makefile
-        sed -i "s/^PKG_RELEASE:=.*/PKG_RELEASE:=1/" package/passwall-ssh/Makefile
-        
-        echo "CONFIG_PACKAGE_badvpn-tun2socks=y" >> .config
-        echo "CONFIG_PACKAGE_passwall-ssh=y" >> .config
-        make defconfig
+          CORE_DYNAMIC="$(readelf -d package/passwall-ssh/files/usr/bin/passwall-ssh-core)"
+          printf '%s\n' "$CORE_DYNAMIC" | grep -Fq 'libssh2.so.1'
+          printf '%s\n' "$CORE_DYNAMIC" | grep -Fq '/usr/lib/passwall-ssh'
+          UDPC_DYNAMIC="$(readelf -d package/passwall-ssh/files/usr/bin/udp-custom)"
+          printf '%s\n' "$UDPC_DYNAMIC" | grep -Fq 'libngtcp2.so.16'
+          printf '%s\n' "$UDPC_DYNAMIC" | grep -Fq 'libngtcp2_crypto_gnutls.so.8'
 
-    - name: 1. Compile BadVPN
-      working-directory: sdk
-      run: |
-        make package/badvpn/{clean,compile} -j$(nproc) V=s
+          for binary in passwall-ssh-core dnstt-client badvpn-tun2socks udp-custom; do
+            test -x "package/passwall-ssh/files/usr/bin/$binary"
+            file "package/passwall-ssh/files/usr/bin/$binary"
+          done
 
-    - name: 2. Inject BadVPN into Passwall-SSH
-      working-directory: sdk
-      run: |
-        BIN_PATH=$(find build_dir/ -path "*/usr/bin/badvpn-tun2socks" -type f | head -n 1)
-        if [ -z "$BIN_PATH" ]; then
-          BIN_PATH=$(find build_dir/ -name "badvpn-tun2socks" -type f | grep -v "/CMakeFiles/" | head -n 1)
-        fi
-        if [ -z "$BIN_PATH" ]; then
-          echo "Error: badvpn-tun2socks binary not found!"
-          exit 1
-        fi
-        mkdir -p package/passwall-ssh/files/usr/bin/
-        mkdir -p package/passwall-ssh/files/usr/share/passwall-ssh/
-        cp "$BIN_PATH" package/passwall-ssh/files/usr/bin/badvpn-tun2socks
-        chmod +x package/passwall-ssh/files/usr/bin/badvpn-tun2socks
-        
-        echo "$APP_VERSION" \
-        > package/passwall-ssh/files/usr/share/passwall-ssh/version
+          echo "PASS: SSH core, SlowDNS, BadVPN, UDP-Custom and all runtime libraries copied from CORE/."
 
-    - name: 2b. Build and inject patched DNSTT client
-      working-directory: go-dnstt
-      env:
-        GOOS: linux
-        GOARCH: ${{ matrix.arch_item.goarch }}
-        CGO_ENABLED: "0"
-        GOARM: ${{ matrix.arch_item.goarm }}
-        GOMIPS: ${{ matrix.arch_item.gomips }}
-        GO386: ${{ matrix.arch_item.go386 }}
-      run: |
-        set -euo pipefail
-        BIN="$GITHUB_WORKSPACE/sdk/package/passwall-ssh/files/usr/bin/dnstt-client"
-        mkdir -p "$(dirname "$BIN")"
+      - name: Download and verify matching OpenWrt SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://downloads.openwrt.org/releases/$OPENWRT_VERSION/targets/$TARGET/$SUBTARGET"
+          SDK_LINE="$(curl -fsSL --retry 3 "$BASE/sha256sums" | awk '!found && /openwrt-sdk-.*Linux-x86_64\.tar\.zst$/ { found=1; print }')"
+          test -n "$SDK_LINE"
+          SDK_SHA256="$(printf '%s\n' "$SDK_LINE" | awk '{print $1}')"
+          SDK_FILE="$(printf '%s\n' "$SDK_LINE" | awk '{sub(/^\*/, "", $2); print $2}')"
+          curl -fL --retry 3 --connect-timeout 20 --max-time 1200 \
+            "$BASE/$SDK_FILE" -o /tmp/openwrt-sdk.tar.zst
+          echo "$SDK_SHA256  /tmp/openwrt-sdk.tar.zst" | sha256sum -c -
+          tar --zstd -xf /tmp/openwrt-sdk.tar.zst
+          SDK_DIR="$(find . -maxdepth 1 -type d -name "${SDK_FILE%.tar.zst}" -print -quit)"
+          test -n "$SDK_DIR"
+          mv "$SDK_DIR" sdk
 
-        echo "Building patched DNSTT client for OpenWrt ${{ matrix.arch_item.arch }}"
-        echo "Go target: GOOS=$GOOS GOARCH=$GOARCH GOARM=${GOARM:-default} GOMIPS=${GOMIPS:-default} GO386=${GO386:-default}"
-        go version
-        go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$BIN" ./dnstt-client
+      - name: Prepare and compile Passwall-SSH application package
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=$APP_VERSION/" package/passwall-ssh/Makefile
+          grep -Fx "PKG_VERSION:=$APP_VERSION" package/passwall-ssh/Makefile
 
-        test -s "$BIN"
-        chmod 0755 "$BIN"
-        file "$BIN"
-        readelf -h "$BIN" | grep -E 'Class:|Machine:'
-        sha256sum "$BIN"
-        ls -lh "$BIN"
+          cp -a package/passwall-ssh sdk/package/passwall-ssh
+          cd sdk
+          cat >> .config <<'SDK_PACKAGE_CONFIG'
+          CONFIG_PACKAGE_passwall-ssh=y
+          SDK_PACKAGE_CONFIG
+          make defconfig
 
-    - name: 3. Compile Passwall-SSH
-      working-directory: sdk
-      run: |
-        make package/passwall-ssh/{clean,compile} -j$(nproc) V=s
+          # SDK package metadata may omit providers for shared libraries that are
+          # installed as normal OpenWrt runtime dependencies. Register the SONAMEs
+          # used by the bundled binaries so CheckDependencies can map them to
+          # DEPENDS (libopenssl + libgnutls + zlib).
+          TARGET_STAGING_DIR="$(find staging_dir -mindepth 1 -maxdepth 1 -type d -name 'target-*' -print -quit)"
+          if [[ -z "$TARGET_STAGING_DIR" ]]; then
+            echo "Target SDK staging directory not found"
+            find staging_dir -maxdepth 3 -type d -print | sort
+            exit 1
+          fi
+          PKGINFO_DIR="$TARGET_STAGING_DIR/pkginfo"
+          mkdir -p "$PKGINFO_DIR"
+          printf '%s\n' libcrypto.so.3 libssl.so.3 > "$PKGINFO_DIR/libopenssl.provides"
+          printf '%s\n' libgnutls.so.30 > "$PKGINFO_DIR/libgnutls.provides"
+          printf '%s\n' libz.so.1 > "$PKGINFO_DIR/zlib.provides"
 
-    - name: Prepare Release Artifacts
-      run: |
-        mkdir -p release
-        PKG=$(find sdk/bin/packages/ -name "passwall-ssh*.${{ matrix.owrt.ext }}" 2>/dev/null | head -n 1)
-        if [ -z "$PKG" ]; then
-          PKG=$(find sdk/bin/ -name "passwall-ssh*.${{ matrix.owrt.ext }}" | head -n 1)
-        fi
-        if [ -z "$PKG" ]; then
-          echo "Error: file passwall-ssh*.${{ matrix.owrt.ext }} tidak ditemukan!"
-          exit 1
-        fi
-        CUSTOM_NAME="passwall-ssh_${{ matrix.owrt.major }}_${APP_VERSION}_${{ matrix.arch_item.arch }}.${{ matrix.owrt.ext }}"
-        cp "$PKG" "release/$CUSTOM_NAME"
-        echo "Generated package: $CUSTOM_NAME"
-        ls -lh release/
+          for entry in \
+            "$PKGINFO_DIR/libopenssl.provides" \
+            "$PKGINFO_DIR/libgnutls.provides" \
+            "$PKGINFO_DIR/zlib.provides"; do
+            test -s "$entry"
+            cat "$entry"
+          done
+          grep -Fxq 'libgnutls.so.30' "$PKGINFO_DIR/libgnutls.provides"
 
-    - name: Upload Artifacts per Matrix
-      uses: actions/upload-artifact@v4
-      with:
-        name: passwall-${{ matrix.owrt.major }}-${{ matrix.arch_item.arch }}
-        path: release/*
+          make package/passwall-ssh/compile -j"$(nproc)" V=s
+
+      - name: Verify complete IPK/APK payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release verify
+          if [[ "$PACKAGE_FORMAT" == "ipk" ]]; then
+            PACKAGE="$(find sdk/bin/packages -type f \
+              -name "passwall-ssh_${APP_VERSION}_${PACKAGE_ARCH}.ipk" -print -quit)"
+            test -n "$PACKAGE"
+            # OpenWrt 24.10 IPK is a gzip-compressed tar containing
+            # debian-binary, control.tar.gz, and data.tar.gz.
+            mkdir -p verify/ipk
+            tar -xzf "$PACKAGE" -C verify/ipk
+            test "$(cat verify/ipk/debian-binary)" = "2.0"
+            test -s verify/ipk/control.tar.gz
+            test -s verify/ipk/data.tar.gz
+            # List data archive directly; do not decompress it to a pipe
+            # and then ask tar to gzip-decompress the already plain tar stream.
+            tar -tzf verify/ipk/data.tar.gz | sed 's#^\./##' > verify/files.txt
+            for member in \
+              'usr/bin/passwall-ssh-core' \
+              'usr/bin/dnstt-client' \
+              'usr/bin/badvpn-tun2socks' \
+              'usr/bin/udp-custom' \
+              'usr/lib/libngtcp2.so.16' \
+              'usr/lib/libngtcp2.so.16.2.3' \
+              'usr/lib/libngtcp2_crypto_gnutls.so.8' \
+              'usr/lib/libngtcp2_crypto_gnutls.so.8.1.1' \
+              'usr/lib/passwall-ssh/libssh2.so.1' \
+              'usr/lib/passwall-ssh/libssh2.so.1.0.1'; do
+              grep -Fqx "$member" verify/files.txt
+            done
+            cp "$PACKAGE" "release/passwall-ssh_${OPENWRT_MAJOR}_${APP_VERSION}_${OUTPUT_ARCH}.ipk"
+            if [[ "$PACKAGE_ARCH" == "arm_cortex-a7_neon-vfpv4" ]]; then
+              cp "$PACKAGE" "release/passwall-ssh_${OPENWRT_MAJOR}_${APP_VERSION}_arm_cortex-a7.ipk"
+            fi
+          elif [[ "$PACKAGE_FORMAT" == "apk" ]]; then
+            PACKAGE="$(find sdk/bin/packages -type f \
+              -name "passwall-ssh-${APP_VERSION}.apk" -print -quit)"
+            test -n "$PACKAGE"
+            APK_TOOL="$GITHUB_WORKSPACE/sdk/staging_dir/host/bin/apk"
+            test -x "$APK_TOOL"
+            "$APK_TOOL" extract --allow-untrusted --destination verify "$PACKAGE"
+            for member in \
+              verify/usr/bin/passwall-ssh-core \
+              verify/usr/bin/dnstt-client \
+              verify/usr/bin/badvpn-tun2socks \
+              verify/usr/bin/udp-custom \
+              verify/usr/lib/libngtcp2.so.16 \
+              verify/usr/lib/libngtcp2.so.16.2.3 \
+              verify/usr/lib/libngtcp2_crypto_gnutls.so.8 \
+              verify/usr/lib/libngtcp2_crypto_gnutls.so.8.1.1 \
+              verify/usr/lib/passwall-ssh/libssh2.so.1 \
+              verify/usr/lib/passwall-ssh/libssh2.so.1.0.1; do
+              test -e "$member" || test -L "$member"
+            done
+            cp "$PACKAGE" "release/passwall-ssh_${OPENWRT_MAJOR}_${APP_VERSION}_${OUTPUT_ARCH}.apk"
+            if [[ "$PACKAGE_ARCH" == "arm_cortex-a7_neon-vfpv4" ]]; then
+              cp "$PACKAGE" "release/passwall-ssh_${OPENWRT_MAJOR}_${APP_VERSION}_arm_cortex-a7.apk"
+            fi
+          else
+            echo "Unsupported package format: $PACKAGE_FORMAT"
+            exit 1
+          fi
+
+          (
+            cd release
+            sha256sum * > SHA256SUMS
+          )
+          file release/*
+          ls -lh release/
+          echo "PASS: full package contains SSH core, SlowDNS, BadVPN, UDP-Custom and QUIC runtime libraries."
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: passwall-ssh-package-openwrt${{ matrix.owrt.version }}-${{ matrix.arch_item.arch }}
+          path: release/*
+          if-no-files-found: error
+          retention-days: 30
 
 
-  test-dnstt-client:
-    name: Test patched HTTP Custom DNSTT client
+  summarize:
+    needs: [setup, verify-core, build]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
+      - name: Download all package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
 
-    - name: Set up Go
-      uses: actions/setup-go@v5
-      with:
-        go-version: "1.24.4"
-        cache: true
-        cache-dependency-path: go-dnstt/go.sum
+      - name: Verify package matrix and prepare checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd packages
+          IPK_COUNT="$(find . -maxdepth 1 -type f -name '*.ipk' | wc -l)"
+          APK_COUNT="$(find . -maxdepth 1 -type f -name '*.apk' | wc -l)"
+          TOTAL_COUNT=$((IPK_COUNT + APK_COUNT))
+          find . -maxdepth 1 -type f -printf '%f %s bytes\n' | sort
+          test "$IPK_COUNT" -eq 9
+          test "$APK_COUNT" -eq 9
+          test "$TOTAL_COUNT" -eq 18
+          rm -f SHA256SUMS
+          sha256sum *.ipk *.apk > SHA256SUMS
+          echo "PASS: produced 9 IPK + 9 APK packages (18 release assets) for app version ${{ needs.setup.outputs.app_version }}."
 
-    - name: Test Go source and HTTP Custom implementation
-      working-directory: go-dnstt
-      run: |
-        set -euo pipefail
-        go version
-        go mod verify
-        go test ./...
-        go vet ./dns ./dnstt-client ./turbotunnel
+      - name: Upload combined release packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: Passwall-SSH-Packages-v${{ needs.setup.outputs.app_version }}
+          path: packages/*
+          if-no-files-found: error
+          retention-days: 30
 
-    - name: Build and smoke-test native dnstt-client
-      working-directory: go-dnstt
-      run: |
-        set -euo pipefail
-        mkdir -p dist
-        CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-          go build -trimpath -buildvcs=false -ldflags="-s -w" \
-          -o dist/dnstt-client-linux-amd64 ./dnstt-client
-        dist/dnstt-client-linux-amd64 -help > dist/dnstt-client-help.txt 2>&1 || true
-        grep -E -- '-httpcustom|-qtype|-udp|-pubkey-file' dist/dnstt-client-help.txt
-        file dist/dnstt-client-linux-amd64
-        sha256sum dist/dnstt-client-linux-amd64
-        
-  release:
-    needs: [setup, build]
+  publish-release:
+    needs: [setup, verify-core, build, summarize]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
-    - name: Download all artifacts
-      uses: actions/download-artifact@v4
-      with:
-        path: all-artifacts
-        merge-multiple: true
+      - name: Download verified package set
+        uses: actions/download-artifact@v4
+        with:
+          name: Passwall-SSH-Packages-v${{ needs.setup.outputs.app_version }}
+          path: release-assets
 
-    - name: Display downloaded files
-      run: ls -lh all-artifacts/
+      - name: Verify release contents and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_VERSION: ${{ needs.setup.outputs.app_version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          IPK_COUNT="$(find . -maxdepth 1 -type f -name '*.ipk' | wc -l)"
+          APK_COUNT="$(find . -maxdepth 1 -type f -name '*.apk' | wc -l)"
+          test "$IPK_COUNT" -eq 9
+          test "$APK_COUNT" -eq 9
+          test -s SHA256SUMS
+          sha256sum -c SHA256SUMS
 
-    - name: Create GitHub Release
-      uses: softprops/action-gh-release@v2
-      with:
-        tag_name: v${{ needs.setup.outputs.version }}
-        name: Passwall-SSH v${{ needs.setup.outputs.version }}
-        body: |
-          # STABIL - Optimal Performance 🚀
+          RELEASE_TAG="v${APP_VERSION}"
 
-          * Perbaikan beberapa bug.
-          ---
-          ### Arsitektur & Versi yang Tersedia:
-          - **OpenWrt 24.x** (\`.ipk\`)
-          - **OpenWrt 25.x** (\`.apk\`)
+          cat > RELEASE_NOTES.md <<NOTES
+          ## Passwall-SSH ${APP_VERSION}
+          NOTES
 
-        draft: false
-        prerelease: false
-        make_latest: true
-        overwrite_files: false
-        files: all-artifacts/*
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Updating existing release ${RELEASE_TAG} with correctly named packages."
+            RELEASE_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq '.id')"
+            OLD_ASSET_IDS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" --jq '.[] | select(.name == "SHA256SUMS" or (.name | endswith(".ipk")) or (.name | endswith(".apk"))) | .id')"
+            if [[ -n "$OLD_ASSET_IDS" ]]; then
+              while IFS= read -r ASSET_ID; do
+                [[ -n "$ASSET_ID" ]] || continue
+                gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${ASSET_ID}"
+              done <<< "$OLD_ASSET_IDS"
+            fi
+            gh release upload "${RELEASE_TAG}" ./*.ipk ./*.apk SHA256SUMS \
+              --repo "${GITHUB_REPOSITORY}"
+            gh release edit "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Passwall-SSH ${APP_VERSION}" \
+              --notes-file RELEASE_NOTES.md
+          else
+            gh release create "${RELEASE_TAG}" ./*.ipk ./*.apk SHA256SUMS \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Passwall-SSH ${APP_VERSION}" \
+              --notes-file RELEASE_NOTES.md \
+              --target "${GITHUB_SHA}"
+          fi
