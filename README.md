@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License">
 </p>
 
-Passwall-SSH is a LuCI-based tunneling application for OpenWrt. It brings SSH HTTP/TLS tunneling, SlowDNS (DNSTT), and UDP-Custom into one interface, with integrated TUN routing, connection monitoring, and watchdog recovery.
+Passwall-SSH is a LuCI-based tunneling application for OpenWrt. It brings SSH HTTP/TLS tunneling, SlowDNS (DNSTT) and UDP-Custom into one interface, with integrated TUN routing, connection monitoring, and watchdog recovery.
 
 </div>
 
