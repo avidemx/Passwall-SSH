@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: sync-core-package-passwall-ssh-core
@@ -51,6 +52,7 @@ jobs:
           find destination/package -type f | wc -l
 
       - name: Commit and push synchronized folders
+        id: commit
         shell: bash
         working-directory: destination
         run: |
@@ -60,7 +62,23 @@ jobs:
           git add -A CORE package
           if git diff --cached --quiet; then
             echo "CORE and package already match build-core/main."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             git commit -m "Sync CORE and package from build-core"
             git push origin HEAD:main
+            echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
+
+      # A push made with GITHUB_TOKEN does not start another push-triggered
+      # workflow. Explicitly dispatch the package build after a real sync.
+      - name: Trigger Passwall-SSH package build
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --method POST \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/build.yml/dispatches" \
+            -f ref=main
+          echo "Package build dispatched for synchronized CORE/ and package/."
