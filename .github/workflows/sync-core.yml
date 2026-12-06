@@ -1,0 +1,66 @@
+name: Sync CORE and package from build-core
+
+on:
+  push:
+    branches:
+      - Passwall-SSH-CORE
+    paths:
+      - ".github/workflows/sync-core.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-core-package-passwall-ssh-core
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Passwall-SSH destination branch
+        uses: actions/checkout@v4
+        with:
+          ref: Passwall-SSH-CORE
+          path: destination
+          fetch-depth: 0
+
+      - name: Checkout build-core source
+        uses: actions/checkout@v4
+        with:
+          repository: avidemx/build-core
+          ref: main
+          path: source
+
+      - name: Replace CORE and package with source folders
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d source/CORE/openwrt
+          test -f source/CORE/openwrt/SHA256SUMS
+          test -d source/package/passwall-ssh
+          rm -rf destination/CORE destination/package
+          cp -a source/CORE destination/CORE
+          cp -a source/package destination/package
+          test -f destination/CORE/openwrt/SHA256SUMS
+          test -f destination/package/passwall-ssh/Makefile
+          echo "CORE size:"
+          du -sh destination/CORE
+          echo "Package files:"
+          find destination/package -type f | wc -l
+
+      - name: Commit and push synchronized folders
+        shell: bash
+        working-directory: destination
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A CORE package
+          if git diff --cached --quiet; then
+            echo "CORE and package already match build-core/main."
+          else
+            git commit -m "Sync CORE and package from build-core"
+            git push origin HEAD:Passwall-SSH-CORE
+          fi
