@@ -26,16 +26,26 @@ SOCKS_ADDR="127.0.0.1:$SOCKS_PORT"
 TUN2SOCKS_BIN="/usr/bin/badvpn-tun2socks"
 TUN2SOCKS_PID="$RUN/tun2socks.pid"
 TUN_CREATED="$RUN/tun.created"
-RP_FILTER_BACKUP="$RUN/rp_filter.all"
+RP_FILTER_BACKUP="$RUN/rp_filter.all" # Legacy backup from older versions.
+SYSCTL_BACKUP="$RUN/kernel-sysctl.bak"
+ROUTE_STATE="$RUN/routing.resources"
+NFT_OWNER_COMMENT="passwall-ssh-slowdns"
 
-# Keep the same routing identifiers as Passwall-SSH (passwall-ssh.sh).
-# The DNS resolver is explicitly bypassed so SlowDNS UDP/53 never loops into tun0.
+DNS_PROXY_PORT="5353"
+DNS_PROXY_ADDR="127.0.0.1:$DNS_PROXY_PORT"
+DNS_PROXY_UPSTREAM="8.8.8.8:53"
+DNS_PROXY_PID="$RUN/dnsproxy.pid"
+DNSMASQ_BACKUP="/etc/passwall-ssh-slowdns.dnsmasq.bak"
+
+# SlowDNS-specific routing identifiers.
+# The DNS resolver transport port is bypassed so SlowDNS never loops into tun0.
+# Keep table 100 for compatibility, but use a dedicated fwmark/rule priority.
+# Routes are added (never replaced) and individually tracked for safe cleanup.
 ROUTE_TABLE="100"
-ROUTE_MARK="1"
-ROUTE_PREF="11530"
-BYPASS_PREF="11520"
-NFT_TABLE="tunfw"
-FW_CHAIN="passwall_fwd"
+ROUTE_MARK="0x50575344"
+ROUTE_PREF="31530"
+NFT_TABLE="passwall_slowdns"
+FW_CHAIN="passwall_slowdns_fwd"
 
 mkdir -p "$RUN" /tmp/etc
 umask 077
@@ -70,6 +80,14 @@ SSH_PASSWORD=""
 write_status() {
     printf '%s\n' "$1" > "$STATUS.tmp"
     mv "$STATUS.tmp" "$STATUS"
+}
+
+record_resource() {
+    printf '%s\n' "$1" >> "$ROUTE_STATE"
+}
+
+owns_resource() {
+    [ -f "$ROUTE_STATE" ] && grep -Fxq "$1" "$ROUTE_STATE" 2>/dev/null
 }
 
 log() {
@@ -329,6 +347,12 @@ port_listening() {
         grep -E "[:.]$_port([^0-9]|$)" >/dev/null 2>&1
 }
 
+udp_port_listening() {
+    _port="$1"
+    { netstat -lnu 2>/dev/null; ss -lnu 2>/dev/null; } |
+        grep -E "[:.]$_port([^0-9]|$)" >/dev/null 2>&1
+}
+
 pid_alive() {
     _file="$1"
     [ -f "$_file" ] || return 1
@@ -367,33 +391,196 @@ detect_network() {
     fi
 }
 
+backup_dnsmasq() {
+    [ -f "$DNSMASQ_BACKUP" ] && return 0
+    command -v uci >/dev/null 2>&1 || return 0
+    uci -q show dhcp.@dnsmasq[0] >/dev/null 2>&1 || return 0
+
+    _noresolv_present=0
+    _noresolv_value=$(uci -q get dhcp.@dnsmasq[0].noresolv 2>/dev/null)
+    if uci -q show dhcp.@dnsmasq[0] 2>/dev/null | grep -q '\.noresolv='; then
+        _noresolv_present=1
+    fi
+    _cur_servers=$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null)
+
+    {
+        printf 'NORESOLV_PRESENT=%s\n' "$_noresolv_present"
+        printf 'NORESOLV_VALUE=%s\n' "$_noresolv_value"
+        for _s in $_cur_servers; do
+            printf 'SERVER=%s\n' "$_s"
+        done
+    } > "$DNSMASQ_BACKUP.tmp" || {
+        rm -f "$DNSMASQ_BACKUP.tmp"
+        return 1
+    }
+
+    mv "$DNSMASQ_BACKUP.tmp" "$DNSMASQ_BACKUP" || {
+        rm -f "$DNSMASQ_BACKUP.tmp"
+        return 1
+    }
+    return 0
+}
+
+configure_dnsmasq() {
+    command -v uci >/dev/null 2>&1 || return 0
+    uci -q show dhcp.@dnsmasq[0] >/dev/null 2>&1 || return 0
+
+    if ! backup_dnsmasq; then
+        log_error "Failed to back up the original dnsmasq configuration; DNS settings were not changed."
+        return 1
+    fi
+
+    uci set dhcp.@dnsmasq[0].noresolv='1' || return 1
+    uci -q delete dhcp.@dnsmasq[0].server >/dev/null 2>&1
+    uci add_list dhcp.@dnsmasq[0].server="127.0.0.1#$DNS_PROXY_PORT" || return 1
+    uci commit dhcp || return 1
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1
+    return 0
+}
+
+restore_dnsmasq() {
+    command -v uci >/dev/null 2>&1 || return 0
+    uci -q show dhcp.@dnsmasq[0] >/dev/null 2>&1 || return 0
+
+    # No backup means this supervisor did not capture the original state.
+    # Do not guess and delete a possibly user-configured 127.0.0.1#5353 entry.
+    [ -f "$DNSMASQ_BACKUP" ] || return 0
+
+    _orig_noresolv_present=""
+    _orig_noresolv_value=""
+    _legacy_noresolv=""
+    _orig_servers=""
+
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        case "$_line" in
+            NORESOLV_PRESENT=*) _orig_noresolv_present=${_line#NORESOLV_PRESENT=} ;;
+            NORESOLV_VALUE=*) _orig_noresolv_value=${_line#NORESOLV_VALUE=} ;;
+            NORESOLV=*) _legacy_noresolv=${_line#NORESOLV=} ;;
+            SERVER=*) _orig_servers="$_orig_servers ${_line#SERVER=}" ;;
+        esac
+    done < "$DNSMASQ_BACKUP"
+
+    # Support backups made by the previous supervisor version.
+    if [ -z "$_orig_noresolv_present" ]; then
+        if [ -n "$_legacy_noresolv" ]; then
+            _orig_noresolv_present=1
+            _orig_noresolv_value="$_legacy_noresolv"
+        else
+            _orig_noresolv_present=0
+            _orig_noresolv_value=""
+        fi
+    fi
+
+    if [ "$_orig_noresolv_present" = "1" ]; then
+        uci set dhcp.@dnsmasq[0].noresolv="$_orig_noresolv_value"
+    else
+        uci -q delete dhcp.@dnsmasq[0].noresolv >/dev/null 2>&1
+    fi
+
+    uci -q delete dhcp.@dnsmasq[0].server >/dev/null 2>&1
+    for _s in $_orig_servers; do
+        uci add_list dhcp.@dnsmasq[0].server="$_s"
+    done
+
+    rm -f "$DNSMASQ_BACKUP"
+    uci commit dhcp
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1
+    log "DNSProxy Stopped - DNS Restored"
+}
+
+start_dns_proxy() {
+    if ! command -v dnsproxy >/dev/null 2>&1; then
+        log_error "Binary 'dnsproxy' not found."
+        return 1
+    fi
+
+    dnsproxy -l 127.0.0.1 -p "$DNS_PROXY_PORT" -u "tcp://$DNS_PROXY_UPSTREAM" >/dev/null 2>&1 &
+    _dpid=$!
+    printf '%s\n' "$_dpid" > "$DNS_PROXY_PID"
+
+    _w=0
+    while [ "$_w" -lt 5 ]; do
+        if ! kill -0 "$_dpid" 2>/dev/null; then
+            log_error "DNSProxy exited during startup."
+            rm -f "$DNS_PROXY_PID"
+            return 1
+        fi
+        if udp_port_listening "$DNS_PROXY_PORT" || port_listening "$DNS_PROXY_PORT"; then
+            if ! configure_dnsmasq; then
+                log_error "Failed to configure dnsmasq for DNSProxy."
+                return 1
+            fi
+            log "DNSProxy Started"
+            return 0
+        fi
+        sleep 1
+        _w=$((_w + 1))
+    done
+
+    log_error "DNSProxy failed to listen on $DNS_PROXY_ADDR."
+    terminate_pid "$_dpid"
+    rm -f "$DNS_PROXY_PID"
+    return 1
+}
+
+stop_dns_proxy() {
+    if [ -f "$DNS_PROXY_PID" ]; then
+        terminate_pid "$(cat "$DNS_PROXY_PID" 2>/dev/null)"
+        rm -f "$DNS_PROXY_PID"
+    fi
+    rm -f "$RUN/pdnsd.conf" "$RUN/stubby.yml"
+    restore_dnsmasq
+}
+
 cleanup_fw4() {
     _handle=""
-    while true; do
-        _handle=$(nft -a list chain inet fw4 forward 2>/dev/null |
-            grep "jump $FW_CHAIN" |
-            awk '{ print $NF; exit }')
-        [ -n "$_handle" ] || break
-        nft delete rule inet fw4 forward handle "$_handle" 2>/dev/null || break
-    done
 
-    nft flush chain inet fw4 "$FW_CHAIN" 2>/dev/null
-    nft delete chain inet fw4 "$FW_CHAIN" 2>/dev/null
+    if owns_resource "FW4_JUMP"; then
+        while true; do
+            _handle=$(nft -a list chain inet fw4 forward 2>/dev/null |
+                awk -v chain="$FW_CHAIN" -v owner="$NFT_OWNER_COMMENT" '
+                    index($0, "jump " chain) &&
+                    index($0, "comment \"" owner "\"") { print $NF; exit }')
+            [ -n "$_handle" ] || break
+            nft delete rule inet fw4 forward handle "$_handle" 2>/dev/null || break
+        done
+    fi
 
-    while true; do
-        _handle=$(nft -a list chain inet fw4 srcnat 2>/dev/null |
-            grep "oifname \"$TUN_DEV\" masquerade" |
-            awk '{ print $NF; exit }')
-        [ -n "$_handle" ] || break
-        nft delete rule inet fw4 srcnat handle "$_handle" 2>/dev/null || break
-    done
+    if owns_resource "FW4_MASQ"; then
+        while true; do
+            _handle=$(nft -a list chain inet fw4 srcnat 2>/dev/null |
+                awk -v tun="$TUN_DEV" -v owner="$NFT_OWNER_COMMENT" '
+                    index($0, "oifname \"" tun "\" masquerade") &&
+                    index($0, "comment \"" owner "\"") { print $NF; exit }')
+            [ -n "$_handle" ] || break
+            nft delete rule inet fw4 srcnat handle "$_handle" 2>/dev/null || break
+        done
+    fi
+
+    if owns_resource "FW4_CHAIN"; then
+        nft delete chain inet fw4 "$FW_CHAIN" 2>/dev/null
+    fi
 }
 
 setup_fw4() {
-    nft add chain inet fw4 "$FW_CHAIN" 2>/dev/null
-    if ! nft flush chain inet fw4 "$FW_CHAIN" 2>/dev/null; then
-        log_error "Failed to prepare firewall chain $FW_CHAIN."
-        return 1
+    if nft list chain inet fw4 "$FW_CHAIN" >/dev/null 2>&1; then
+        if ! owns_resource "FW4_CHAIN"; then
+            log_error "fw4 chain $FW_CHAIN already exists and is not owned by this SlowDNS supervisor."
+            return 1
+        fi
+        if ! nft flush chain inet fw4 "$FW_CHAIN"; then
+            log_error "Failed to refresh owned fw4 chain $FW_CHAIN."
+            return 1
+        fi
+    else
+        if ! nft add chain inet fw4 "$FW_CHAIN"; then
+            log_error "Failed to create fw4 chain $FW_CHAIN."
+            return 1
+        fi
+        if ! record_resource "FW4_CHAIN"; then
+            nft delete chain inet fw4 "$FW_CHAIN" 2>/dev/null
+            return 1
+        fi
     fi
 
     # MSS clamping must come before accept rules so matching SYN packets reach it.
@@ -407,17 +594,44 @@ setup_fw4() {
         return 1
     fi
 
-    if ! nft -a list chain inet fw4 forward 2>/dev/null | grep -q "jump $FW_CHAIN"; then
-        if ! nft insert rule inet fw4 forward jump "$FW_CHAIN"; then
+    if nft -a list chain inet fw4 forward 2>/dev/null |
+        grep -Fq "jump $FW_CHAIN comment \"$NFT_OWNER_COMMENT\""; then
+        if ! owns_resource "FW4_JUMP"; then
+            log_error "Found an unowned SlowDNS fw4 jump rule; refusing to claim it."
+            return 1
+        fi
+    else
+        if ! nft insert rule inet fw4 forward jump "$FW_CHAIN" comment "$NFT_OWNER_COMMENT"; then
             log_error "Failed to link $FW_CHAIN to fw4 forward chain."
+            return 1
+        fi
+        if ! record_resource "FW4_JUMP"; then
+            _handle=$(nft -a list chain inet fw4 forward 2>/dev/null |
+                awk -v chain="$FW_CHAIN" -v owner="$NFT_OWNER_COMMENT" '
+                    index($0, "jump " chain) &&
+                    index($0, "comment \"" owner "\"") { print $NF; exit }')
+            [ -n "$_handle" ] && nft delete rule inet fw4 forward handle "$_handle" 2>/dev/null
             return 1
         fi
     fi
 
-    if ! nft -a list chain inet fw4 srcnat 2>/dev/null |
-         grep -q "oifname \"$TUN_DEV\" masquerade"; then
-        if ! nft add rule inet fw4 srcnat oifname "$TUN_DEV" masquerade; then
+    if nft -a list chain inet fw4 srcnat 2>/dev/null |
+        grep -Fq "oifname \"$TUN_DEV\" masquerade comment \"$NFT_OWNER_COMMENT\""; then
+        if ! owns_resource "FW4_MASQ"; then
+            log_error "Found an unowned SlowDNS masquerade rule; refusing to claim it."
+            return 1
+        fi
+    else
+        if ! nft add rule inet fw4 srcnat oifname "$TUN_DEV" masquerade comment "$NFT_OWNER_COMMENT"; then
             log_error "Failed to add masquerade rule for $TUN_DEV."
+            return 1
+        fi
+        if ! record_resource "FW4_MASQ"; then
+            _handle=$(nft -a list chain inet fw4 srcnat 2>/dev/null |
+                awk -v tun="$TUN_DEV" -v owner="$NFT_OWNER_COMMENT" '
+                    index($0, "oifname \"" tun "\" masquerade") &&
+                    index($0, "comment \"" owner "\"") { print $NF; exit }')
+            [ -n "$_handle" ] && nft delete rule inet fw4 srcnat handle "$_handle" 2>/dev/null
             return 1
         fi
     fi
@@ -426,41 +640,100 @@ setup_fw4() {
 }
 
 restore_rp_filter() {
-    if [ -f "$RP_FILTER_BACKUP" ]; then
+    if [ -f "$SYSCTL_BACKUP" ]; then
+        _rp_filter=""
+        _src_valid_mark=""
+        _ip_forward=""
+
+        while IFS='=' read -r _key _value; do
+            case "$_key" in
+                rp_filter_all) _rp_filter="$_value" ;;
+                src_valid_mark) _src_valid_mark="$_value" ;;
+                ip_forward) _ip_forward="$_value" ;;
+            esac
+        done < "$SYSCTL_BACKUP"
+
+        case "$_rp_filter" in
+            0|1|2) sysctl -w net.ipv4.conf.all.rp_filter="$_rp_filter" >/dev/null 2>&1 ;;
+        esac
+        case "$_src_valid_mark" in
+            0|1) sysctl -w net.ipv4.conf.all.src_valid_mark="$_src_valid_mark" >/dev/null 2>&1 ;;
+        esac
+        case "$_ip_forward" in
+            0|1) sysctl -w net.ipv4.ip_forward="$_ip_forward" >/dev/null 2>&1 ;;
+        esac
+        rm -f "$SYSCTL_BACKUP"
+    elif [ -f "$RP_FILTER_BACKUP" ]; then
+        # Compatibility with the old one-value rp_filter backup.
         _old=$(cat "$RP_FILTER_BACKUP" 2>/dev/null)
         case "$_old" in
             0|1|2) sysctl -w net.ipv4.conf.all.rp_filter="$_old" >/dev/null 2>&1 ;;
         esac
-        rm -f "$RP_FILTER_BACKUP"
     fi
+
+    rm -f "$RP_FILTER_BACKUP"
 }
 
 relax_rp_filter() {
-    if [ ! -f "$RP_FILTER_BACKUP" ]; then
-        cat /proc/sys/net/ipv4/conf/all/rp_filter > "$RP_FILTER_BACKUP" 2>/dev/null
+    if [ ! -f "$SYSCTL_BACKUP" ]; then
+        _rp_filter=$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null)
+        _src_valid_mark=$(cat /proc/sys/net/ipv4/conf/all/src_valid_mark 2>/dev/null)
+        _ip_forward=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)
+
+        case "$_rp_filter" in 0|1|2) ;; *) log_error "Cannot read original rp_filter value."; return 1 ;; esac
+        case "$_src_valid_mark" in 0|1) ;; *) log_error "Cannot read original src_valid_mark value."; return 1 ;; esac
+        case "$_ip_forward" in 0|1) ;; *) log_error "Cannot read original ip_forward value."; return 1 ;; esac
+
+        {
+            printf 'rp_filter_all=%s\n' "$_rp_filter"
+            printf 'src_valid_mark=%s\n' "$_src_valid_mark"
+            printf 'ip_forward=%s\n' "$_ip_forward"
+        } > "$SYSCTL_BACKUP.tmp" || return 1
+
+        mv "$SYSCTL_BACKUP.tmp" "$SYSCTL_BACKUP" || {
+            rm -f "$SYSCTL_BACKUP.tmp"
+            return 1
+        }
     fi
-    sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1
-    sysctl -w net.ipv4.conf.all.src_valid_mark=1 >/dev/null 2>&1
-    sysctl -w "net.ipv4.conf.$TUN_DEV.rp_filter=0" >/dev/null 2>&1
-    sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
+
+    sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1 || return 1
+    sysctl -w net.ipv4.conf.all.src_valid_mark=1 >/dev/null 2>&1 || return 1
+    sysctl -w "net.ipv4.conf.$TUN_DEV.rp_filter=0" >/dev/null 2>&1 || return 1
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || return 1
+    return 0
 }
 
 stop_routing() {
+    stop_dns_proxy
+
     if [ -f "$TUN2SOCKS_PID" ]; then
         terminate_pid "$(cat "$TUN2SOCKS_PID" 2>/dev/null)"
         rm -f "$TUN2SOCKS_PID"
     fi
 
-    while ip rule del pref "$BYPASS_PREF" 2>/dev/null; do :; done
-    while ip rule del pref "$ROUTE_PREF" 2>/dev/null; do :; done
-    while ip rule del fwmark "$ROUTE_MARK" table "$ROUTE_TABLE" 2>/dev/null; do :; done
-    ip route flush table "$ROUTE_TABLE" 2>/dev/null
+    # Remove only routes and policy rules that this supervisor recorded as created.
+    if [ -f "$ROUTE_STATE" ]; then
+        while IFS='|' read -r _kind _a _b _c; do
+            case "$_kind" in
+                LAN_ROUTE)
+                    ip route del "$_a" dev "$_b" table "$_c" 2>/dev/null
+                    ;;
+                DEFAULT_ROUTE)
+                    ip route del default dev "$_a" table "$_b" 2>/dev/null
+                    ;;
+                RULE)
+                    ip rule del pref "$_a" fwmark "$_b" table "$_c" 2>/dev/null
+                    ;;
+            esac
+        done < "$ROUTE_STATE"
+    fi
 
     cleanup_fw4
-    if nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
+
+    if owns_resource "NFT_TABLE|$NFT_TABLE"; then
         nft delete table inet "$NFT_TABLE" 2>/dev/null
     fi
-    rm -f "$RUN/nft.rules"
+    rm -f "$RUN/nft.rules" "$ROUTE_STATE"
 
     if [ -f "$TUN_CREATED" ]; then
         ip link del "$TUN_DEV" 2>/dev/null
@@ -472,39 +745,60 @@ stop_routing() {
 
 apply_nft() {
     _rules="$RUN/nft.rules"
-    _resolver_set=""
-    for _resolver_ip in $DNS_RESOLVER_IPS; do
-        [ -n "$_resolver_set" ] && _resolver_set="$_resolver_set, "
-        _resolver_set="${_resolver_set}${_resolver_ip}"
-    done
     {
         cat <<EOF
 add table inet $NFT_TABLE
+add chain inet $NFT_TABLE dstnat { type nat hook prerouting priority dstnat; policy accept; }
 add chain inet $NFT_TABLE prerouting { type filter hook prerouting priority mangle; policy accept; }
 add chain inet $NFT_TABLE output { type route hook output priority mangle; policy accept; }
 add chain inet $NFT_TABLE forward { type filter hook forward priority -1; policy accept; }
-add rule inet $NFT_TABLE forward meta nfproto ipv6 drop
 
-# DNS endpoint, loopback and local tunnel networks must stay direct.
+# Block all IPv6 forwarding and router WAN IPv6 output to prevent IPv6/DNS leaks.
+add rule inet $NFT_TABLE forward meta nfproto ipv6 drop
+add rule inet $NFT_TABLE output meta nfproto ipv6 oifname != "lo" drop
+
+# Force all LAN IPv4 DNS queries (UDP/TCP 53) to local dnsmasq -> DNSProxy.
+add rule inet $NFT_TABLE dstnat iifname "$LAN_IF" meta nfproto ipv4 udp dport 53 redirect to :53
+add rule inet $NFT_TABLE dstnat iifname "$LAN_IF" meta nfproto ipv4 tcp dport 53 redirect to :53
+
+# Block LAN -> WAN UDP (WebRTC STUN, QUIC, external UDP DNS) since SSH/tun2socks is TCP-only.
+add rule inet $NFT_TABLE forward iifname "$LAN_IF" oifname != "$LAN_IF" meta nfproto ipv4 meta l4proto udp drop
+
+# Loopback, local tunnel, multicast, broadcast, and LAN stay direct.
 add rule inet $NFT_TABLE prerouting ip daddr 127.0.0.0/8 accept
 add rule inet $NFT_TABLE prerouting ip daddr $TUN_NET accept
+add rule inet $NFT_TABLE prerouting ip daddr 224.0.0.0/4 accept
+add rule inet $NFT_TABLE prerouting ip daddr 255.255.255.255 accept
 add rule inet $NFT_TABLE output ip daddr 127.0.0.0/8 accept
 add rule inet $NFT_TABLE output ip daddr $TUN_NET accept
 add rule inet $NFT_TABLE output ip daddr 224.0.0.0/4 accept
 add rule inet $NFT_TABLE output ip daddr 255.255.255.255 accept
 EOF
+        # Bypass ONLY the exact SlowDNS transport protocol/port on output so tunneled DNS to 8.8.8.8 does not leak.
         for _resolver_ip in $DNS_RESOLVER_IPS; do
-            cat <<EOF
-add rule inet $NFT_TABLE prerouting ip daddr $_resolver_ip accept
-add rule inet $NFT_TABLE output ip daddr $_resolver_ip accept
+            if [ "$DNS_TRANSPORT" = "UDP" ]; then
+                cat <<EOF
+add rule inet $NFT_TABLE output ip daddr $_resolver_ip udp dport $DNS_UDP_PORT accept
 EOF
+            else
+                cat <<EOF
+add rule inet $NFT_TABLE output ip daddr $_resolver_ip tcp dport $DNS_UDP_PORT accept
+EOF
+            fi
         done
+
         if [ -n "$LAN_SUBNET" ]; then
             cat <<EOF
 add rule inet $NFT_TABLE prerouting iifname "$LAN_IF" ip daddr $LAN_SUBNET accept
 add rule inet $NFT_TABLE output ip daddr $LAN_SUBNET accept
 EOF
         fi
+
+        # Drop any direct router UDP DNS/QUIC/DoQ on WAN not belonging to SlowDNS transport.
+        cat <<EOF
+add rule inet $NFT_TABLE output meta nfproto ipv4 oifname != "lo" udp dport { 53, 443, 853 } drop
+EOF
+
         if [ -n "$WAN_GW" ] && ipv4_ok "$WAN_GW"; then
             cat <<EOF
 add rule inet $NFT_TABLE prerouting iifname "$LAN_IF" ip daddr $WAN_GW accept
@@ -512,16 +806,27 @@ add rule inet $NFT_TABLE output ip daddr $WAN_GW accept
 EOF
         fi
 
-        # Mark TCP only because OpenSSH -D and tun2socks (without udpgw) do not forward UDP.
+        # Do not mark LAN TCP/53 because dstnat redirects it locally to dnsmasq.
         cat <<EOF
-add rule inet $NFT_TABLE prerouting iifname "$LAN_IF" meta nfproto ipv4 udp dport { 443, 853 } ip daddr != { $_resolver_set } drop
+add rule inet $NFT_TABLE prerouting iifname "$LAN_IF" meta nfproto ipv4 tcp dport 53 accept
 add rule inet $NFT_TABLE prerouting iifname "$LAN_IF" meta nfproto ipv4 meta l4proto tcp meta mark set $ROUTE_MARK
 add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto tcp meta mark set $ROUTE_MARK
 EOF
     } > "$_rules" || return 1
 
-    nft delete table inet "$NFT_TABLE" 2>/dev/null
-    nft -f "$_rules"
+    if nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
+        log_error "nftables table inet $NFT_TABLE already exists; refusing to overwrite an unverified table."
+        return 1
+    fi
+
+    if ! nft -f "$_rules"; then
+        return 1
+    fi
+    record_resource "NFT_TABLE|$NFT_TABLE" || {
+        nft delete table inet "$NFT_TABLE" 2>/dev/null
+        return 1
+    }
+    return 0
 }
 
 start_routing() {
@@ -581,13 +886,24 @@ start_routing() {
         routing_fail "Failed to configure or bring up interface $TUN_DEV."
         return 1
     fi
-    relax_rp_filter
+    : > "$ROUTE_STATE" || {
+        routing_fail "Failed to create routing ownership state."
+        return 1
+    }
+
+    if ! relax_rp_filter; then
+        routing_fail "Failed to save or apply the required kernel routing sysctls."
+        return 1
+    fi
 
     "$TUN2SOCKS_BIN" \
         --tundev "$TUN_DEV" \
         --netif-ipaddr "$TUN_GATEWAY" \
         --netif-netmask 255.255.255.252 \
         --socks-server-addr "$SOCKS_ADDR" \
+        --udpgw-remote-server-addr 127.0.0.1:7100 \
+        --udpgw-max-connections 128 \
+        --udpgw-connection-buffer-size 8 \
         >/dev/null 2>&1 &
     _pid=$!
     printf '%s\n' "$_pid" > "$TUN2SOCKS_PID"
@@ -597,44 +913,47 @@ start_routing() {
         return 1
     fi
 
+    # Never flush or replace shared routes. Refuse to take over an existing
+    # default route or policy-rule priority, then add and track only our entries.
+    if ip -4 route show table "$ROUTE_TABLE" 2>/dev/null | grep -q '^default'; then
+        routing_fail "Routing table $ROUTE_TABLE already has a default route; refusing to overwrite another service's route."
+        return 1
+    fi
+
     if [ -n "$LAN_SUBNET" ]; then
-        if ! ip route replace "$LAN_SUBNET" dev "$LAN_IF" table "$ROUTE_TABLE"; then
-            routing_fail "Failed to add LAN route $LAN_SUBNET."
+        if ! ip route add "$LAN_SUBNET" dev "$LAN_IF" table "$ROUTE_TABLE"; then
+            routing_fail "Could not add LAN route $LAN_SUBNET to table $ROUTE_TABLE without replacing an existing route."
+            return 1
+        fi
+        if ! record_resource "LAN_ROUTE|$LAN_SUBNET|$LAN_IF|$ROUTE_TABLE"; then
+            ip route del "$LAN_SUBNET" dev "$LAN_IF" table "$ROUTE_TABLE" 2>/dev/null
+            routing_fail "Failed to record ownership of the LAN route."
             return 1
         fi
     fi
 
-    # Keep all resolver IPv4 addresses on the physical WAN, outside tun0.
-    for _resolver_ip in $DNS_RESOLVER_IPS; do
-        if [ -n "$WAN_GW" ]; then
-            if ! ip route replace "$_resolver_ip/32" via "$WAN_GW" dev "$WAN_IF" table "$ROUTE_TABLE"; then
-                routing_fail "Failed to add DNS endpoint bypass route for $_resolver_ip via gateway $WAN_GW."
-                return 1
-            fi
-        else
-            if ! ip route replace "$_resolver_ip/32" dev "$WAN_IF" table "$ROUTE_TABLE"; then
-                routing_fail "Failed to add DNS endpoint bypass route for $_resolver_ip via interface $WAN_IF."
-                return 1
-            fi
-        fi
-    done
-
-    if ! ip route replace default dev "$TUN_DEV" table "$ROUTE_TABLE"; then
-        routing_fail "Failed to add default route to table $ROUTE_TABLE."
+    if ! ip route add default dev "$TUN_DEV" table "$ROUTE_TABLE"; then
+        routing_fail "Failed to add the default route to table $ROUTE_TABLE without replacing an existing route."
+        return 1
+    fi
+    if ! record_resource "DEFAULT_ROUTE|$TUN_DEV|$ROUTE_TABLE"; then
+        ip route del default dev "$TUN_DEV" table "$ROUTE_TABLE" 2>/dev/null
+        routing_fail "Failed to record ownership of the TUN default route."
         return 1
     fi
 
-    while ip rule del pref "$BYPASS_PREF" 2>/dev/null; do :; done
-    while ip rule del pref "$ROUTE_PREF" 2>/dev/null; do :; done
-    while ip rule del fwmark "$ROUTE_MARK" table "$ROUTE_TABLE" 2>/dev/null; do :; done
+    if ip -4 rule show 2>/dev/null | grep -Eq "^[[:space:]]*$ROUTE_PREF:"; then
+        routing_fail "Policy rule priority $ROUTE_PREF is already used; refusing to delete or replace another service's rule."
+        return 1
+    fi
 
-    for _resolver_ip in $DNS_RESOLVER_IPS; do
-        if ! ip rule add pref "$BYPASS_PREF" to "$_resolver_ip/32" table main; then
-            log_warning "Policy bypass rule for $_resolver_ip unavailable; falling back to nftables and /32 route."
-        fi
-    done
     if ! ip rule add pref "$ROUTE_PREF" fwmark "$ROUTE_MARK" table "$ROUTE_TABLE"; then
         routing_fail "Failed to add fwmark policy rule."
+        return 1
+    fi
+    if ! record_resource "RULE|$ROUTE_PREF|$ROUTE_MARK|$ROUTE_TABLE"; then
+        ip rule del pref "$ROUTE_PREF" fwmark "$ROUTE_MARK" table "$ROUTE_TABLE" 2>/dev/null
+        routing_fail "Failed to record ownership of the fwmark policy rule."
         return 1
     fi
 
@@ -649,6 +968,12 @@ start_routing() {
     fi
 
     ip route flush cache 2>/dev/null
+
+    if ! start_dns_proxy; then
+        routing_fail "Failed to start DNS proxy; aborting to prevent DNS leak."
+        return 1
+    fi
+
     return 0
 }
 
@@ -661,6 +986,10 @@ routing_watchdog() {
        ! nft -a list chain inet fw4 srcnat 2>/dev/null | grep -q "oifname \"$TUN_DEV\" masquerade"; then
         route_log "fw4 forwarding or masquerade rules disappeared; restoring..."
         setup_fw4 || return 1
+    fi
+    if ! pid_alive "$DNS_PROXY_PID"; then
+        route_log "DNSProxy process stopped unexpectedly."
+        return 1
     fi
 
     if [ -f "$DNSTT_LOG" ]; then
@@ -1088,10 +1417,10 @@ else
                         done
                         if [ "$STOPPING" = "0" ]; then
                             pid_alive "$TUN2SOCKS_PID" || route_log "BadVPN tun2socks process stopped."
-                            log "SSH, SlowDNS, or VPN route disconnected. Reconnecting..."
+                            log "SlowDNS disconnected. Reconnecting..."
                         fi
                     else
-                        log_warning "VPN routing setup failed. Retrying connection..."
+                        log_warning "SlowDNS routing setup failed. Retrying connection..."
                     fi
                 else
                     if [ "$STOPPING" = "0" ]; then
