@@ -29,7 +29,7 @@ jobs:
       - name: Checkout build-core source
         uses: actions/checkout@v4
         with:
-          repository: winpotatoaja/superlite_core
+          repository: avidemx/build_core
           ref: main
           path: source
 
