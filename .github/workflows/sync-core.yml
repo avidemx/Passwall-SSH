@@ -1,11 +1,6 @@
 name: ⚡⚡⚡
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - ".github/workflows/sync-core.yml"
   workflow_dispatch:
 
 permissions:
