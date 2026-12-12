@@ -45,8 +45,7 @@ jobs:
           # Restore executable permissions lost when CORE binaries were committed.
           find CORE/openwrt -type f \( \
           -name passwall-ssh-core -o \
-          -name dnstt-client -o \
-          -name badvpn-tun2socks -o \
+          -name slowdns -o \
           -name udp-custom \
           \) -exec chmod 0755 {} +
           
@@ -60,7 +59,7 @@ jobs:
               i386_pentium4 mips_24kc mipsel_24kc x86_64; do
               RUNTIME_DIR="CORE/openwrt/$owrt/$arch"
               test -d "$RUNTIME_DIR"
-              for binary in passwall-ssh-core dnstt-client badvpn-tun2socks udp-custom; do
+              for binary in passwall-ssh-core slowdns udp-custom; do
                 test -s "$RUNTIME_DIR/usr/bin/$binary"
                 test -x "$RUNTIME_DIR/usr/bin/$binary"
               done
@@ -110,8 +109,6 @@ jobs:
           - target: "rockchip"
             subtarget: "armv8"
             arch: "aarch64_generic"
-          # Cortex-A7 aliases share the same actual OpenWrt package arch and
-          # runtime binaries; package this unique architecture only once.
           - target: "sunxi"
             subtarget: "cortexa7"
             arch: "arm_cortex-a7_neon-vfpv4"
@@ -162,11 +159,10 @@ jobs:
 
           chmod 0755 \
             "$RUNTIME_DIR/usr/bin/passwall-ssh-core" \
-            "$RUNTIME_DIR/usr/bin/dnstt-client" \
-            "$RUNTIME_DIR/usr/bin/badvpn-tun2socks" \
+            "$RUNTIME_DIR/usr/bin/slowdns" \
             "$RUNTIME_DIR/usr/bin/udp-custom"
 
-          for binary in passwall-ssh-core dnstt-client badvpn-tun2socks udp-custom; do
+          for binary in passwall-ssh-core slowdns udp-custom; do
             test -s "$RUNTIME_DIR/usr/bin/$binary"
             test -x "$RUNTIME_DIR/usr/bin/$binary"
           done
@@ -190,7 +186,7 @@ jobs:
           printf '%s\n' "$UDPC_DYNAMIC" | grep -Fq 'libngtcp2.so.16'
           printf '%s\n' "$UDPC_DYNAMIC" | grep -Fq 'libngtcp2_crypto_gnutls.so.8'
 
-          for binary in passwall-ssh-core dnstt-client badvpn-tun2socks udp-custom; do
+          for binary in passwall-ssh-core slowdns udp-custom; do
             test -x "package/passwall-ssh/files/usr/bin/$binary"
             file "package/passwall-ssh/files/usr/bin/$binary"
           done
@@ -276,8 +272,7 @@ jobs:
             tar -tzf verify/ipk/data.tar.gz | sed 's#^\./##' > verify/files.txt
             for member in \
               'usr/bin/passwall-ssh-core' \
-              'usr/bin/dnstt-client' \
-              'usr/bin/badvpn-tun2socks' \
+              'usr/bin/slowdns' \
               'usr/bin/udp-custom' \
               'usr/lib/libngtcp2.so.16' \
               'usr/lib/libngtcp2.so.16.2.3' \
@@ -300,8 +295,7 @@ jobs:
             "$APK_TOOL" extract --allow-untrusted --destination verify "$PACKAGE"
             for member in \
               verify/usr/bin/passwall-ssh-core \
-              verify/usr/bin/dnstt-client \
-              verify/usr/bin/badvpn-tun2socks \
+              verify/usr/bin/slowdns \
               verify/usr/bin/udp-custom \
               verify/usr/lib/libngtcp2.so.16 \
               verify/usr/lib/libngtcp2.so.16.2.3 \
