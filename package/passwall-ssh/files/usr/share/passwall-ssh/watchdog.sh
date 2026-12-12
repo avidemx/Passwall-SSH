@@ -5,7 +5,8 @@ ENV_FILE="/usr/share/passwall-ssh/passwall-ssh.env"
 PAYLOAD_FILE="/usr/share/passwall-ssh/passwall-ssh.payload"
 CORE_BIN="/usr/bin/passwall-ssh-core"
 CORE_PID_FILE="/var/run/passwall-ssh-core.pid"
-TUN2SOCKS_PID="/var/run/passwall-ssh-tun2socks.pid"
+# Historical PID path; this now tracks the HEV tunnel process.
+TUN_ENGINE_PID="/var/run/passwall-ssh-tun2socks.pid"
 RETRY_FILE="/tmp/etc/passwall-ssh.retry"
 STATE_FILE="/tmp/etc/passwall-ssh.state"
 AUTH_FAILED_FILE="/tmp/etc/passwall-ssh.auth_failed"
@@ -102,9 +103,6 @@ trigger_restart() {
         write_state "STARTING"
         touch /tmp/etc/passwall-ssh.is_retry
 
-        # Preserve the original watchdog contract: rc.common's standard
-        # restart action owns the complete stop/start transition.
-        # init preserves the TOFU pin only for an automatic is_retry restart.
         /etc/init.d/passwall-ssh restart &
     else
         log "$REASON"
@@ -117,8 +115,6 @@ trigger_restart() {
 }
 
 handle_startup_events() {
-    # Keep the original marker order: generic failure, authentication,
-    # then SSH KEX/host-key failure.
     if [ -f "$NEED_RESTART_FILE" ]; then
         local DETAIL
         DETAIL="$(head -n 1 "$NEED_RESTART_FILE" 2>/dev/null)"
@@ -203,8 +199,6 @@ echo "$CORE_PID" > "$CORE_PID_FILE"
 sleep 1
 wait_port 1080 60
 
-# Start routing only after the SSH core has authenticated and opened SOCKS5.
-# Routing errors publish need_restart; they never start a parallel rollback.
 /usr/share/passwall-ssh/passwall-ssh.sh start &
 
 LOOP_COUNTER=0
@@ -213,8 +207,6 @@ while true; do
     sleep 2
     LOOP_COUNTER=$((LOOP_COUNTER + 1))
 
-    # Do not reset retry count merely because SOCKS is ready. Routing and
-    # DNSProxy must both finish; passwall-ssh.sh writes CONNECTED only then.
     if [ "$STABLE_RESET_DONE" = "0" ] &&
        [ "$(cat "$STATE_FILE" 2>/dev/null)" = "CONNECTED" ]; then
         rm -f "$RETRY_FILE"
@@ -242,12 +234,13 @@ while true; do
         trigger_restart "FATAL: passwall-ssh-core PID file disappeared!"
     fi
 
-    if [ -f "$TUN2SOCKS_PID" ]; then
-        TUN_PID="$(cat "$TUN2SOCKS_PID" 2>/dev/null)"
+    if [ -f "$TUN_ENGINE_PID" ]; then
+        TUN_PID="$(cat "$TUN_ENGINE_PID" 2>/dev/null)"
         if ! pid_is_running "$TUN_PID"; then
-            trigger_restart "FATAL: badvpn-tun2socks crashed or died!"
+            trigger_restart "FATAL: HEV TUN engine crashed or died!"
         fi
     fi
+
 
     if [ "$LOOP_COUNTER" -ge 150 ]; then
         TEMP_LOG="$(mktemp)"
