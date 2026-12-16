@@ -41,16 +41,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -d CORE/openwrt
+          fail() { echo "::error::$1"; exit 1; }
+
+          test -d CORE/openwrt || fail "Direktori CORE/openwrt tidak ditemukan."
+
           # Restore executable permissions lost when CORE binaries were committed.
           find CORE/openwrt -type f \( \
-          -name passwall-ssh-core -o \
-          -name slowdns -o \
-          -name udp-custom \
+            -name passwall-ssh-core -o \
+            -name slowdns -o \
+            -name udp-custom \
           \) -exec chmod 0755 {} +
-          
+
           BUILD_COUNT="$(find CORE/openwrt -mindepth 2 -maxdepth 2 -type d | wc -l)"
-          test "$BUILD_COUNT" -eq 18
+          echo "Detected BUILD_COUNT=$BUILD_COUNT"
+          if [[ "$BUILD_COUNT" -ne 18 ]]; then
+            find CORE/openwrt -mindepth 1 -maxdepth 2 -type d | sort
+            fail "BUILD_COUNT=$BUILD_COUNT (diharapkan 18)."
+          fi
 
           for owrt in 24.10.8 25.12.5; do
             for arch in \
@@ -58,26 +65,25 @@ jobs:
               arm_cortex-a7 arm_cortex-a7_neon-vfpv4 arm_cortex-a9 \
               i386_pentium4 mips_24kc mipsel_24kc x86_64; do
               RUNTIME_DIR="CORE/openwrt/$owrt/$arch"
-              test -d "$RUNTIME_DIR"
+              test -d "$RUNTIME_DIR" || fail "Direktori tidak ditemukan: $RUNTIME_DIR"
               for binary in passwall-ssh-core slowdns udp-custom; do
-                test -s "$RUNTIME_DIR/usr/bin/$binary"
-                test -x "$RUNTIME_DIR/usr/bin/$binary"
+                test -s "$RUNTIME_DIR/usr/bin/$binary" || fail "Binary hilang/kosong: $RUNTIME_DIR/usr/bin/$binary"
+                test -x "$RUNTIME_DIR/usr/bin/$binary" || fail "Binary tidak executable: $RUNTIME_DIR/usr/bin/$binary"
               done
               for library in \
                 libngtcp2.so.16 libngtcp2.so.16.2.3 \
                 libngtcp2_crypto_gnutls.so.8 libngtcp2_crypto_gnutls.so.8.1.1; do
-                test -s "$RUNTIME_DIR/usr/lib/$library"
+                test -s "$RUNTIME_DIR/usr/lib/$library" || fail "Library hilang/kosong: $RUNTIME_DIR/usr/lib/$library"
               done
-              test -s "$RUNTIME_DIR/usr/lib/passwall-ssh/libssh2.so.1"
-              test -s "$RUNTIME_DIR/usr/lib/passwall-ssh/libssh2.so.1.0.1"
+              test -s "$RUNTIME_DIR/usr/lib/passwall-ssh/libssh2.so.1" || fail "Library hilang/kosong: $RUNTIME_DIR/usr/lib/passwall-ssh/libssh2.so.1"
+              test -s "$RUNTIME_DIR/usr/lib/passwall-ssh/libssh2.so.1.0.1" || fail "Library hilang/kosong: $RUNTIME_DIR/usr/lib/passwall-ssh/libssh2.so.1.0.1"
             done
           done
 
           if [[ -s CORE/openwrt/SHA256SUMS ]]; then
             (cd CORE/openwrt && sha256sum -c SHA256SUMS)
           else
-            echo "::error::CORE/openwrt/SHA256SUMS tidak ditemukan."
-            exit 1
+            fail "CORE/openwrt/SHA256SUMS tidak ditemukan."
           fi
           echo "PASS: 18 prebuilt runtime targets in root CORE/ verified."
 
