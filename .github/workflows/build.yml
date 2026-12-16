@@ -266,7 +266,8 @@ jobs:
           mkdir -p release verify
           if [[ "$PACKAGE_FORMAT" == "ipk" ]]; then
             PACKAGE="$(find sdk/bin/packages -type f \
-              -name "passwall-ssh_${APP_VERSION}_${PACKAGE_ARCH}.ipk" -print -quit)"
+              \( -name "passwall-ssh_${APP_VERSION}_${PACKAGE_ARCH}.ipk" -o -name "passwall-ssh_${APP_VERSION}-*_${PACKAGE_ARCH}.ipk" \) \
+              -print -quit)"
             if [[ -z "$PACKAGE" ]]; then
               echo "Daftar file di sdk/bin/packages:"
               find sdk/bin/packages -type f | sort || true
@@ -302,7 +303,8 @@ jobs:
             fi
           elif [[ "$PACKAGE_FORMAT" == "apk" ]]; then
             PACKAGE="$(find sdk/bin/packages -type f \
-              -name "passwall-ssh-${APP_VERSION}.apk" -print -quit)"
+              \( -name "passwall-ssh-${APP_VERSION}.apk" -o -name "passwall-ssh-${APP_VERSION}-r*.apk" \) \
+              -print -quit)"
             if [[ -z "$PACKAGE" ]]; then
               echo "Daftar file di sdk/bin/packages:"
               find sdk/bin/packages -type f | sort || true
