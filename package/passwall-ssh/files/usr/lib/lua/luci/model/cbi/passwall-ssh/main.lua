@@ -12,12 +12,12 @@ m = Map("passwall-ssh")
 if not m.uci:get("passwall-ssh", "main") then
     m.uci:section("passwall-ssh", "sshtls", "main", {
         enabled = "0",
-        hostkey_pin = "0",
+        hostkey_pin = "1",
         allow_insecure = "0",
-		udp_allow_insecure = "0",
+        udp_allow_insecure = "0",
+        debug_log = "0",
         dns_proto = "UDP",
         dns_ip = "1.1.1.1",
-        debug_log = "0"
     })
     m.uci:save("passwall-ssh")
     m.uci:commit("passwall-ssh")
@@ -122,7 +122,7 @@ local function mode_display_name(mode)
 end
 
 local function get_initial_local_ip()
-    local route_out = sys.exec([[ip route 2>/dev/null | awk '/^default/ {
+    local route_script = [[awk '/^default/ {
         src=""; dev="";
         for(i=1;i<=NF;i++) {
             if($i=="src") src=$(i+1);
@@ -131,7 +131,11 @@ local function get_initial_local_ip()
         if(dev!="tun0" && (src!="" || dev!="")) { print src "|" dev; found=1; exit }
         if(!fallback && (src!="" || dev!="")) fallback=src "|" dev;
     }
-    END { if(!found && fallback!="") print fallback }']]) or ""
+    END { if(!found && fallback!="") print fallback }]]
+    local route_out = sys.exec("ip -4 route show default 2>/dev/null | " .. route_script) or ""
+    if route_out == "" then
+        route_out = sys.exec("ip -6 route show default 2>/dev/null | " .. route_script) or ""
+    end
     route_out = route_out:gsub("[\r\n]+", "")
     local src_ip, dev = route_out:match("^([^|]*)|([^|]*)$")
     src_ip = (src_ip or ""):gsub("%s+", "")
@@ -139,6 +143,9 @@ local function get_initial_local_ip()
 
     if src_ip == "" and dev ~= "" and dev:match("^[%w%.%-_]+$") then
         src_ip = (sys.exec("ip -4 addr show dev '" .. dev .. "' 2>/dev/null | awk '/inet / {split($2,a,\"/\"); print a[1]; exit}'") or ""):gsub("%s+", "")
+        if src_ip == "" then
+            src_ip = (sys.exec("ip -6 addr show dev '" .. dev .. "' scope global 2>/dev/null | awk '/inet6/ && $2 !~ /^fe80:/ {split($2,a,\"/\"); print a[1]; exit}'") or ""):gsub("%s+", "")
+        end
     end
 
     if src_ip ~= "" and dev ~= "" then
@@ -323,7 +330,7 @@ header_ui.cfgvalue = function()
 	.hide-main-fields #cbi-passwall-ssh-main-hostkey_pin,
 	.hide-main-fields #cbi-passwall-ssh-main-allow_insecure,
 	.hide-main-fields #cbi-passwall-ssh-main-udp_allow_insecure,
-	.hide-main-fields #cbi-passwall-ssh-main-debug_log { display: none !important; }
+    .hide-main-fields #cbi-passwall-ssh-main-debug_log,
 
 	.hide-dns-fields #cbi-passwall-ssh-main-dns_proto,
 	.hide-dns-fields #cbi-passwall-ssh-main-dns_ip,
@@ -333,9 +340,64 @@ header_ui.cfgvalue = function()
 	html.pw-mode-not-ssh #cbi-passwall-ssh-main-allow_insecure,
 	html.pw-mode-not-ssh #tab_dns { display: none !important; }
 	html.pw-mode-not-udpcustom #cbi-passwall-ssh-main-udp_allow_insecure,
-	html.pw-mode-not-udpcustom #cbi-passwall-ssh-main-debug_log { display: none !important; }
+    html.pw-mode-not-udpcustom #cbi-passwall-ssh-main-debug_log { display: none !important; }
 
     .cbi-button-reset { display: none !important; }
+    .pw-tunnel-filter {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+    }
+    .pw-tunnel-filter button {
+        padding: 6px 12px;
+        min-height: 32px;
+        border: 1px solid rgba(128,128,128,.3);
+        border-radius: 4px;
+        background: rgba(128,128,128,.06);
+        color: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        line-height: 1.3;
+        cursor: pointer;
+        transition: background-color .18s ease, border-color .18s ease, color .18s ease;
+    }
+    .pw-tunnel-filter button:hover {
+        border-color: #1689d7;
+        background: rgba(22,137,215,.1);
+    }
+    .pw-tunnel-filter button.active {
+        border-color: #1689d7;
+        background: #1689d7;
+        color: #fff;
+    }
+    .pw-tunnel-filter-empty {
+        margin-top: 6px;
+        color: #d9822b;
+        font-size: 12px;
+    }
+
+    #cbi-passwall-ssh-profile .pw-profile-add-top {
+        display: block !important;
+        width: auto !important;
+        max-width: max-content !important;
+        min-width: 0 !important;
+        margin: 0 0 12px 0 !important;
+        padding: 0 !important;
+        text-align: left !important;
+        flex: 0 0 auto !important;
+    }
+    #cbi-passwall-ssh-profile .pw-profile-add-top > .cbi-button-add {
+        display: inline-block !important;
+        box-sizing: border-box !important;
+        width: auto !important;
+        min-width: 0 !important;
+        max-width: max-content !important;
+        margin: 0 !important;
+        padding: 0 14px !important;
+        flex: 0 0 auto !important;
+    }
+
     .pw-save-apply {
         min-width: 0; min-height: 0; padding: 6px 14px !important;
         font-size: 13px; line-height: 1.35; font-weight: 600;
@@ -694,14 +756,64 @@ header_ui.cfgvalue = function()
             return el;
         }
 
+        var currentProfileTunnelFilter = INITIAL_MODE;
+
         function getSelectedProfileType() {
             var sel = document.querySelector('#cbi-passwall-ssh-main-selected_profile select');
-            if (!sel) return INITIAL_MODE;
-            if (!sel.value) return 'ssh';
+            if (!sel) return currentProfileTunnelFilter || INITIAL_MODE;
+            if (!sel.value) return currentProfileTunnelFilter || 'ssh';
             var t = PROFILE_TYPES[sel.value];
             if (t === 'slowdns' || t === 'udpcustom') return t;
             return 'ssh';
         }
+
+        window.filterProfilesByTunnel = function(mode) {
+            if (mode !== 'slowdns' && mode !== 'udpcustom') mode = 'ssh';
+
+            var profileSel = document.querySelector('#cbi-passwall-ssh-main-selected_profile select');
+            if (!profileSel) return;
+
+            var previousValue = profileSel.value;
+            var availableCount = 0;
+
+            for (var i = 0; i < profileSel.options.length; i++) {
+                var option = profileSel.options[i];
+                if (option.value === '') {
+                    option.hidden = false;
+                    option.style.display = '';
+                    continue;
+                }
+
+                var profileType = PROFILE_TYPES[option.value] || 'ssh';
+                var visible = (profileType === mode);
+                option.hidden = !visible;
+                option.style.display = visible ? '' : 'none';
+                if (visible) availableCount++;
+            }
+
+            if (previousValue && (PROFILE_TYPES[previousValue] || 'ssh') !== mode) {
+                profileSel.value = '';
+            }
+
+            currentProfileTunnelFilter = mode;
+
+            var buttons = document.querySelectorAll('.pw-tunnel-filter button[data-tunnel-filter]');
+            for (var j = 0; j < buttons.length; j++) {
+                var active = buttons[j].getAttribute('data-tunnel-filter') === mode;
+                buttons[j].classList.toggle('active', active);
+                buttons[j].setAttribute('aria-pressed', active ? 'true' : 'false');
+            }
+
+            var emptyNote = document.getElementById('pw-tunnel-filter-empty');
+            if (emptyNote) {
+                emptyNote.textContent = availableCount === 0
+                    ? 'No ' + modeLabel(mode) + ' profiles available. Add one in the Profile tab.'
+                    : '';
+                emptyNote.style.display = availableCount === 0 ? 'block' : 'none';
+            }
+
+            syncProfileModeUI();
+        };
 
         function syncProfileModeUI() {
          var mode = getSelectedProfileType();
@@ -758,6 +870,29 @@ header_ui.cfgvalue = function()
                 .catch(function(e) { console.log("Failed to load update status"); });
         }
 
+        function setTunnelFilterVisibility(tabName) {
+            var filter = document.querySelector('.pw-tunnel-filter');
+            if (!filter) return;
+
+            // Hide the entire LuCI option row, including its "Tunnel" label.
+            var row = filter;
+            while (row && row !== document.body) {
+                if (row.classList && row.classList.contains('cbi-value')) break;
+                row = row.parentElement;
+            }
+
+            // Compatibility fallback for LuCI templates that omit .cbi-value.
+            if (!row || row === document.body) {
+                row = document.getElementById('cbi-passwall-ssh-main-_tunnel_filter');
+            }
+            if (!row || row === document.body) {
+                row = filter.parentElement && filter.parentElement.parentElement;
+            }
+
+            if (row) {
+                row.style.display = (tabName === 'main') ? '' : 'none';
+            }
+        }
         function switchTab(tabName) {
             var mode = getSelectedProfileType();
             var visibleTabs = (mode === 'ssh')
@@ -809,6 +944,8 @@ header_ui.cfgvalue = function()
                     secMain.classList.add('hide-main-fields');
                 }
             }
+
+            setTunnelFilterVisibility(tabName);
 
             if (secConfig) secConfig.style.display = (tabName === 'config') ? 'block' : 'none';
             if (saveWrap) saveWrap.style.display = 'flex';
@@ -1064,7 +1201,45 @@ header_ui.cfgvalue = function()
             }
         };
 
+        function arrangeProfileList() {
+            var section = document.getElementById('cbi-passwall-ssh-profile') || findSection('marker-config');
+            if (!section) return;
+
+            var table = section.querySelector('table.cbi-section-table');
+            if (!table) return;
+
+            // LuCI places the Add control after the table by default.
+            // Move the existing control above the same table; do not recreate it.
+            var addControl = section.querySelector('.cbi-section-create');
+            if (addControl && table.parentNode) {
+                var addButton = addControl.querySelector('.cbi-button-add');
+                addControl.classList.add('pw-profile-add-top');
+
+                // Force compact sizing inline as well, so theme/mobile CSS cannot
+                // stretch the Add button to the full width of the profile table.
+                addControl.style.setProperty('display', 'block', 'important');
+                addControl.style.setProperty('width', 'auto', 'important');
+                addControl.style.setProperty('max-width', 'max-content', 'important');
+                addControl.style.setProperty('min-width', '0', 'important');
+                addControl.style.setProperty('flex', '0 0 auto', 'important');
+
+                if (addButton) {
+                    addButton.style.setProperty('display', 'inline-block', 'important');
+                    addButton.style.setProperty('box-sizing', 'border-box', 'important');
+                    addButton.style.setProperty('width', 'auto', 'important');
+                    addButton.style.setProperty('min-width', '0', 'important');
+                    addButton.style.setProperty('max-width', 'max-content', 'important');
+                    addButton.style.setProperty('flex', '0 0 auto', 'important');
+                    addButton.style.setProperty('padding', '0 14px', 'important');
+                }
+
+                table.parentNode.insertBefore(addControl, table);
+            }
+
+        }
+
         function initPasswallUI() {
+            arrangeProfileList();
             var requestedTab = 'main';
             var tabHashMatch = (window.location.hash || '').match(/^#tab=(main|dns|config|update|log)$/);
             if (tabHashMatch) {
@@ -1080,6 +1255,7 @@ header_ui.cfgvalue = function()
                 profileSel.addEventListener('input', syncProfileModeUI);
             }
 
+            window.filterProfilesByTunnel(INITIAL_MODE);
             syncProfileModeUI();
             switchTab(requestedTab);
         }
@@ -1111,6 +1287,22 @@ enabled = s:option(Flag, "enabled", translate("Main switch"))
 enabled.default = "0"
 enabled.rmempty = false
 
+tunnel_filter = s:option(DummyValue, "_tunnel_filter", translate("Tunnel"))
+tunnel_filter.rawhtml = true
+tunnel_filter.cfgvalue = function()
+    return [[
+        <div class="pw-tunnel-filter" role="group" aria-label="Tunnel">
+            <button type="button" data-tunnel-filter="ssh" aria-pressed="false"
+                onclick="filterProfilesByTunnel('ssh')">SSH HTTP / TLS</button>
+            <button type="button" data-tunnel-filter="slowdns" aria-pressed="false"
+                onclick="filterProfilesByTunnel('slowdns')">SlowDNS</button>
+            <button type="button" data-tunnel-filter="udpcustom" aria-pressed="false"
+                onclick="filterProfilesByTunnel('udpcustom')">UDP Custom</button>
+        </div>
+        <div id="pw-tunnel-filter-empty" class="pw-tunnel-filter-empty" style="display:none;"></div>
+    ]]
+end
+
 sel = s:option(ListValue, "selected_profile", translate("Profile"))
 sel.default = ""
 sel:value("", "-- Select Profile --")
@@ -1130,7 +1322,7 @@ end)
 
 hostkey_pin = s:option(Flag, "hostkey_pin", translate("SSH Host Pinned"),
     translate("Verify the SSH server host key fingerprint to protect against Man-in-the-Middle (MITM) attacks."))
-hostkey_pin.default = "0"
+hostkey_pin.default = "1"
 hostkey_pin.rmempty = false
 
 allow_insecure = s:option(Flag, "allow_insecure", translate("Allow Insecure"),
@@ -1182,6 +1374,48 @@ conf = m:section(TypedSection, "profile", "<span id='marker-config'></span>")
 conf.template = "cbi/tblsection"
 conf.addremove = true
 conf.anonymous = true
+
+-- Keep the profile table grouped by transport type:
+-- SSH first, then SlowDNS, then UDP Custom.
+-- Profiles inside each group are sorted by alias for easier lookup.
+function conf.cfgsections(self)
+    local profiles = {}
+
+    m.uci:foreach("passwall-ssh", "profile", function(p)
+        local id = p[".name"]
+        if id then
+            local rank = 1
+            if p.type == "slowdns" then
+                rank = 2
+            elseif p.type == "udpcustom" then
+                rank = 3
+            end
+
+            local alias = (p.alias and p.alias ~= "") and p.alias or id
+            table.insert(profiles, {
+                id = id,
+                rank = rank,
+                name = string.lower(alias)
+            })
+        end
+    end)
+
+    table.sort(profiles, function(a, b)
+        if a.rank ~= b.rank then
+            return a.rank < b.rank
+        end
+        if a.name ~= b.name then
+            return a.name < b.name
+        end
+        return a.id < b.id
+    end)
+
+    local sections = {}
+    for _, profile in ipairs(profiles) do
+        table.insert(sections, profile.id)
+    end
+    return sections
+end
 
 function conf.remove(self, section)
     local active_prof = m.uci:get("passwall-ssh", "main", "selected_profile")
@@ -1252,7 +1486,8 @@ host_port_list = conf:option(DummyValue, "host_port", "Port / Info")
 function host_port_list.cfgvalue(self, section)
     local t = m.uci:get("passwall-ssh", section, "type") or "ssh"
     if t == "slowdns" then
-        return m.uci:get("passwall-ssh", section, "dns_transport") or "UDP"
+        local resolver = m.uci:get("passwall-ssh", section, "dns_resolver")
+        return (resolver and resolver ~= "") and resolver or "1.1.1.1"
     elseif t == "udpcustom" then
         return m.uci:get("passwall-ssh", section, "ports") or "1-65535"
     end
