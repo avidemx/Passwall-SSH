@@ -261,20 +261,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
           mkdir -p release verify
           if [[ "$PACKAGE_FORMAT" == "ipk" ]]; then
             PACKAGE="$(find sdk/bin/packages -type f \
               -name "passwall-ssh_${APP_VERSION}_${PACKAGE_ARCH}.ipk" -print -quit)"
-            test -n "$PACKAGE"
-            # OpenWrt 24.10 IPK is a gzip-compressed tar containing
-            # debian-binary, control.tar.gz, and data.tar.gz.
+            if [[ -z "$PACKAGE" ]]; then
+              echo "Daftar file di sdk/bin/packages:"
+              find sdk/bin/packages -type f | sort || true
+              fail "IPK tidak ditemukan: passwall-ssh_${APP_VERSION}_${PACKAGE_ARCH}.ipk"
+            fi
+
             mkdir -p verify/ipk
             tar -xzf "$PACKAGE" -C verify/ipk
-            test "$(cat verify/ipk/debian-binary)" = "2.0"
-            test -s verify/ipk/control.tar.gz
-            test -s verify/ipk/data.tar.gz
-            # List data archive directly; do not decompress it to a pipe
-            # and then ask tar to gzip-decompress the already plain tar stream.
+            test "$(cat verify/ipk/debian-binary)" = "2.0" || fail "debian-binary bukan 2.0"
+            test -s verify/ipk/control.tar.gz || fail "control.tar.gz hilang/kosong"
+            test -s verify/ipk/data.tar.gz || fail "data.tar.gz hilang/kosong"
+
             tar -tzf verify/ipk/data.tar.gz | sed 's#^\./##' > verify/files.txt
             for member in \
               'usr/bin/passwall-ssh-core' \
@@ -286,7 +290,11 @@ jobs:
               'usr/lib/libngtcp2_crypto_gnutls.so.8.4.2' \
               'usr/lib/passwall-ssh/libssh2.so.1' \
               'usr/lib/passwall-ssh/libssh2.so.1.0.1'; do
-              grep -Fqx "$member" verify/files.txt
+              if ! grep -Fqx "$member" verify/files.txt; then
+                echo "Isi data.tar.gz (verify/files.txt):"
+                cat verify/files.txt
+                fail "File tidak ada di dalam IPK: $member"
+              fi
             done
             cp "$PACKAGE" "release/passwall-ssh_${OPENWRT_MAJOR}_${APP_VERSION}_${OUTPUT_ARCH}.ipk"
             if [[ "$PACKAGE_ARCH" == "arm_cortex-a7_neon-vfpv4" ]]; then
@@ -295,9 +303,14 @@ jobs:
           elif [[ "$PACKAGE_FORMAT" == "apk" ]]; then
             PACKAGE="$(find sdk/bin/packages -type f \
               -name "passwall-ssh-${APP_VERSION}.apk" -print -quit)"
-            test -n "$PACKAGE"
+            if [[ -z "$PACKAGE" ]]; then
+              echo "Daftar file di sdk/bin/packages:"
+              find sdk/bin/packages -type f | sort || true
+              fail "APK tidak ditemukan: passwall-ssh-${APP_VERSION}.apk"
+            fi
+
             APK_TOOL="$GITHUB_WORKSPACE/sdk/staging_dir/host/bin/apk"
-            test -x "$APK_TOOL"
+            test -x "$APK_TOOL" || fail "APK_TOOL tidak ditemukan/tidak executable: $APK_TOOL"
             "$APK_TOOL" extract --allow-untrusted --destination verify "$PACKAGE"
             for member in \
               verify/usr/bin/passwall-ssh-core \
@@ -309,15 +322,18 @@ jobs:
               verify/usr/lib/libngtcp2_crypto_gnutls.so.8.4.2 \
               verify/usr/lib/passwall-ssh/libssh2.so.1 \
               verify/usr/lib/passwall-ssh/libssh2.so.1.0.1; do
-              test -e "$member" || test -L "$member"
+              if [[ ! -e "$member" && ! -L "$member" ]]; then
+                echo "Isi ekstrak APK (verify/):"
+                find verify -maxdepth 5 | sort
+                fail "File tidak ada di dalam APK: $member"
+              fi
             done
             cp "$PACKAGE" "release/passwall-ssh_${OPENWRT_MAJOR}_${APP_VERSION}_${OUTPUT_ARCH}.apk"
             if [[ "$PACKAGE_ARCH" == "arm_cortex-a7_neon-vfpv4" ]]; then
               cp "$PACKAGE" "release/passwall-ssh_${OPENWRT_MAJOR}_${APP_VERSION}_arm_cortex-a7.apk"
             fi
           else
-            echo "Unsupported package format: $PACKAGE_FORMAT"
-            exit 1
+            fail "Unsupported package format: $PACKAGE_FORMAT"
           fi
 
           (
