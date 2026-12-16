@@ -71,8 +71,8 @@ jobs:
                 test -x "$RUNTIME_DIR/usr/bin/$binary" || fail "Binary tidak executable: $RUNTIME_DIR/usr/bin/$binary"
               done
               for library in \
-                libngtcp2.so.16 libngtcp2.so.16.2.3 \
-                libngtcp2_crypto_gnutls.so.8 libngtcp2_crypto_gnutls.so.8.1.1; do
+                libngtcp2.so.16 libngtcp2.so.16.12.0 \
+                libngtcp2_crypto_gnutls.so.8 libngtcp2_crypto_gnutls.so.8.4.2; do
                 test -s "$RUNTIME_DIR/usr/lib/$library" || fail "Library hilang/kosong: $RUNTIME_DIR/usr/lib/$library"
               done
               test -s "$RUNTIME_DIR/usr/lib/passwall-ssh/libssh2.so.1" || fail "Library hilang/kosong: $RUNTIME_DIR/usr/lib/passwall-ssh/libssh2.so.1"
@@ -173,8 +173,8 @@ jobs:
             test -x "$RUNTIME_DIR/usr/bin/$binary"
           done
           for library in \
-            libngtcp2.so.16 libngtcp2.so.16.2.3 \
-            libngtcp2_crypto_gnutls.so.8 libngtcp2_crypto_gnutls.so.8.1.1; do
+            libngtcp2.so.16 libngtcp2.so.16.12.0 \
+            libngtcp2_crypto_gnutls.so.8 libngtcp2_crypto_gnutls.so.8.4.2; do
             test -s "$RUNTIME_DIR/usr/lib/$library"
           done
 
@@ -281,9 +281,9 @@ jobs:
               'usr/bin/slowdns' \
               'usr/bin/udp-custom' \
               'usr/lib/libngtcp2.so.16' \
-              'usr/lib/libngtcp2.so.16.2.3' \
+              'usr/lib/libngtcp2.so.16.12.0' \
               'usr/lib/libngtcp2_crypto_gnutls.so.8' \
-              'usr/lib/libngtcp2_crypto_gnutls.so.8.1.1' \
+              'usr/lib/libngtcp2_crypto_gnutls.so.8.4.2' \
               'usr/lib/passwall-ssh/libssh2.so.1' \
               'usr/lib/passwall-ssh/libssh2.so.1.0.1'; do
               grep -Fqx "$member" verify/files.txt
@@ -304,9 +304,9 @@ jobs:
               verify/usr/bin/slowdns \
               verify/usr/bin/udp-custom \
               verify/usr/lib/libngtcp2.so.16 \
-              verify/usr/lib/libngtcp2.so.16.2.3 \
+              verify/usr/lib/libngtcp2.so.16.12.0 \
               verify/usr/lib/libngtcp2_crypto_gnutls.so.8 \
-              verify/usr/lib/libngtcp2_crypto_gnutls.so.8.1.1 \
+              verify/usr/lib/libngtcp2_crypto_gnutls.so.8.4.2 \
               verify/usr/lib/passwall-ssh/libssh2.so.1 \
               verify/usr/lib/passwall-ssh/libssh2.so.1.0.1; do
               test -e "$member" || test -L "$member"
