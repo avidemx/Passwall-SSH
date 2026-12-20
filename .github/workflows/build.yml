@@ -418,16 +418,16 @@ jobs:
 
           RELEASE_TAG="v${APP_VERSION}"
 
-          cat > RELEASE_NOTES.md <<NOTES
-          # STABIL - Native Core & Performance Upgrade 🚀
+          cat > RELEASE_NOTES.md <<'NOTES'
+                    # Native Core & Performance Upgrade 🚀
 
-          - update
+                    - update
 
-          ---
+                    ---
 
-          - **OpenWrt 24.x** (`.ipk`)
-          - **OpenWrt 25.x** (`.apk`)
-          NOTES
+                    - **OpenWrt 24.x** (`.ipk`)
+                    - **OpenWrt 25.x** (`.apk`)
+                    NOTES
 
           if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             echo "Updating existing release ${RELEASE_TAG} with correctly named packages."
